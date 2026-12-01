@@ -3,6 +3,7 @@
 import os
 import hmac
 import hashlib
+from decimal import Decimal, InvalidOperation
 import httpx
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from pydantic import BaseModel, Field
@@ -119,28 +120,42 @@ async def webhook_mercadopago(
     2. Consulta o pagamento diretamente na API do MP.
     3. Garante idempotência com SELECT ... FOR UPDATE para não creditar duas vezes.
     """
+    # Nunca aceitar notificações quando a configuração de segurança está ausente.
+    secret = os.getenv("MP_WEBHOOK_SECRET")
+    token = os.getenv("MP_ACCESS_TOKEN")
+    if not secret or secret == "SEU_WEBHOOK_SECRET" or not token or token == "APP_USR-SEU-TOKEN-AQUI":
+        raise HTTPException(status_code=503, detail="Webhook não configurado.")
+    data_id = request.query_params.get("data.id")
+    if not data_id or not x_signature or not x_request_id:
+        raise HTTPException(status_code=401, detail="Assinatura ausente.")
+    try:
+        pairs = [part.strip().split("=", 1) for part in x_signature.split(",")]
+        if any(len(pair) != 2 for pair in pairs) or len({pair[0] for pair in pairs}) != len(pairs):
+            raise ValueError
+        values = dict(pairs)
+        ts, v1 = values["ts"], values["v1"]
+        if not ts.isdigit() or len(v1) != 64 or any(c not in "0123456789abcdefABCDEF" for c in v1):
+            raise ValueError
+    except (KeyError, ValueError):
+        raise HTTPException(status_code=401, detail="Assinatura inválida.")
+    manifest = f"id:{data_id};request-id:{x_request_id};ts:{ts};"
+    expected = hmac.new(secret.encode(), manifest.encode(), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected, v1.lower()):
+        raise HTTPException(status_code=401, detail="Assinatura inválida.")
     body = await request.json()
+    if not isinstance(body, dict) or not isinstance(body.get("data"), dict):
+        raise HTTPException(status_code=400, detail="Notificação inválida.")
+    if str(body["data"].get("id")) != data_id:
+        raise HTTPException(status_code=400, detail="ID inconsistente.")
     action = body.get("action") or body.get("type")
-    data_id = str(body.get("data", {}).get("id", ""))
-
-    if not data_id or "payment" not in str(action):
+    if "payment" not in str(action):
         return {"status": "ignored"}
-
-    # Validação de assinatura HMAC do Mercado Pago (quando configurada em produção)
-    if x_signature and MP_WEBHOOK_SECRET != "SEU_WEBHOOK_SECRET":
-        parts = dict(item.split("=") for item in x_signature.split(",") if "=" in item)
-        ts = parts.get("ts", "")
-        v1 = parts.get("v1", "")
-        manifest = f"id:{data_id};request-id:{x_request_id};ts:{ts};"
-        cyphed = hmac.new(MP_WEBHOOK_SECRET.encode(), manifest.encode(), hashlib.sha256).hexdigest()
-        if not hmac.compare_digest(cyphed, v1):
-            raise HTTPException(status_code=401, detail="Assinatura de Webhook inválida.")
 
     # Consulta estado real na API do Mercado Pago
     async with httpx.AsyncClient(timeout=10.0) as client:
         resp = await client.get(
             f"https://api.mercadopago.com/v1/payments/{data_id}",
-            headers={"Authorization": f"Bearer {MP_ACCESS_TOKEN}"}
+            headers={"Authorization": f"Bearer {token}"}
         )
         if resp.status_code != 200:
             raise HTTPException(status_code=400, detail="Pagamento não encontrado no provedor.")
@@ -158,6 +173,19 @@ async def webhook_mercadopago(
 
         if not transacao:
             return {"status": "transaction_not_registered"}
+
+        metadata = payment_info.get("metadata") or {}
+        try:
+            paid = Decimal(str(payment_info["transaction_amount"]))
+            expected_amount = Decimal(str(VALOR_UNITARIO_CREDITO)) * transacao.quantidade
+        except (KeyError, InvalidOperation, TypeError):
+            raise HTTPException(status_code=409, detail="Valor do pagamento inválido.")
+        if (str(payment_info.get("id")) != data_id or
+                payment_info.get("currency_id") != "BRL" or
+                paid != expected_amount or
+                str(metadata.get("usuario_id")) != str(transacao.usuario_id) or
+                str(metadata.get("quantidade_creditos")) != str(transacao.quantidade)):
+            raise HTTPException(status_code=409, detail="Pagamento não corresponde à recarga.")
 
         # Idempotência: se já foi aprovada anteriormente, ignora
         if transacao.status == "aprovada":

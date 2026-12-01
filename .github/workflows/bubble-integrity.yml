@@ -1,0 +1,41 @@
+name: Bubble financial integrity
+on:
+  pull_request:
+    paths:
+      - 'bubble_integrity/**'
+      - 'app/api/v1/pagamentos.py'
+      - '.github/workflows/bubble-integrity.yml'
+  workflow_dispatch:
+jobs:
+  transactions:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: caronex_test
+          POSTGRES_PASSWORD: caronex_test
+          POSTGRES_DB: caronex_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U caronex_test -d caronex_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgresql://caronex_test:caronex_test@localhost:5432/caronex_test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: bubble_integrity/package-lock.json
+      - run: npm ci
+        working-directory: bubble_integrity
+      - run: npm run build
+        working-directory: bubble_integrity
+      - run: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f bubble_integrity/schema.sql
+      - run: npm test
+        working-directory: bubble_integrity
