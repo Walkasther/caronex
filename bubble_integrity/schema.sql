@@ -11,7 +11,7 @@ CREATE TABLE IF NOT EXISTS bubble_integrity.ledger (
   bubble_user_id text NOT NULL REFERENCES bubble_integrity.wallets(bubble_user_id),
   delta integer NOT NULL CHECK (delta <> 0),
   balance_after integer NOT NULL CHECK (balance_after >= 0),
-  kind text NOT NULL CHECK (kind IN ('publication', 'trip_refund', 'admin', 'mercado_pago')),
+  kind text NOT NULL CHECK (kind IN ('publication', 'trip_refund', 'admin', 'bonus', 'mercado_pago')),
   created_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS integrity_ledger_user_idx

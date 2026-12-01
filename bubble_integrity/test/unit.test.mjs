@@ -48,3 +48,32 @@ test('rotas financeiras falham fechadas sem configuração de migração', async
     else process.env.INTEGRITY_WRITES_ENABLED = old;
   }
 });
+
+test('tipos financeiros seguem publicação, estorno e bônus de teste', async () => {
+  const previous = {
+    key: process.env.BUBBLE_INTEGRATION_KEY,
+    enabled: process.env.INTEGRITY_WRITES_ENABLED,
+  };
+  process.env.BUBBLE_INTEGRATION_KEY = 'unit-test-bubble-secret-value';
+  process.env.INTEGRITY_WRITES_ENABLED = 'true';
+  try {
+    for (const item of [
+      { kind: 'contact', delta: -1 },
+      { kind: 'publication', delta: 1 },
+      { kind: 'trip_refund', delta: -1 },
+      { kind: 'bonus', delta: -50 },
+    ]) {
+      const result = await app.fetch(new Request('https://example.test/internal/wallets/entry', {
+        method: 'POST',
+        headers: { 'x-integration-key': process.env.BUBBLE_INTEGRATION_KEY },
+        body: JSON.stringify({ user_id: 'u1', operation_key: 'test:operation', ...item }),
+      }));
+      assert.equal(result.status, 400);
+    }
+  } finally {
+    if (previous.key === undefined) delete process.env.BUBBLE_INTEGRATION_KEY;
+    else process.env.BUBBLE_INTEGRATION_KEY = previous.key;
+    if (previous.enabled === undefined) delete process.env.INTEGRITY_WRITES_ENABLED;
+    else process.env.INTEGRITY_WRITES_ENABLED = previous.enabled;
+  }
+});
