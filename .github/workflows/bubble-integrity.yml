@@ -36,6 +36,8 @@ jobs:
         working-directory: bubble_integrity
       - run: npm run build
         working-directory: bubble_integrity
+      - run: node -e 'import("./dist/index.mjs").then(async ({default: service}) => { const res = await service.fetch(new Request("https://local.test/health")); if (res.status !== 200) process.exit(1); })'
+        working-directory: bubble_integrity
       - run: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f bubble_integrity/schema.sql
       - run: npm test
         working-directory: bubble_integrity

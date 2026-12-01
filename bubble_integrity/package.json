@@ -4,7 +4,7 @@
   "type": "module",
   "scripts": {
     "test": "node --test test/*.test.mjs",
-    "build": "esbuild src/index.mjs --bundle --platform=node --target=node24 --format=esm --external:pg-native --outfile=dist/index.mjs"
+    "build": "esbuild src/index.mjs --bundle --platform=node --target=node24 --format=cjs --external:pg-native --outfile=dist/handler.cjs && cp src/entry.mjs dist/index.mjs"
   },
   "dependencies": {
     "@neon/functions": "^0.11.0",
