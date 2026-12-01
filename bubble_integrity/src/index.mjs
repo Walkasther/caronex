@@ -106,9 +106,9 @@ async function entry(data) {
   if (!validId(data?.user_id) || !/^[-_A-Za-z0-9:]{4,180}$/.test(data.operation_key || '')
       || data.operation_key.startsWith('mp:') || !Number.isSafeInteger(data.delta)
       || data.delta === 0 || Math.abs(data.delta) > 500
-      || !['contact', 'refund', 'admin'].includes(data.kind)
-      || (data.kind === 'contact' && data.delta >= 0)
-      || (data.kind === 'refund' && data.delta <= 0)) fail(400, 'Lançamento inválido');
+      || !['publication', 'trip_refund', 'admin'].includes(data.kind)
+      || (data.kind === 'publication' && data.delta >= 0)
+      || (data.kind === 'trip_refund' && data.delta <= 0)) fail(400, 'Lançamento inválido');
   return transaction(async (db) => {
     const locked = await db.query('SELECT balance FROM bubble_integrity.wallets WHERE bubble_user_id=$1 FOR UPDATE', [data.user_id]);
     if (!locked.rows.length) fail(409, 'Carteira ainda não migrada');

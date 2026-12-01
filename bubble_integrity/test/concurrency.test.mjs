@@ -42,7 +42,7 @@ test('PostgreSQL: avaliações, débito e webhook concorrentes mantêm efeito ú
     const reviews = await Promise.all(Array.from({ length: 12 }, () => post('/internal/reviews', review)));
     assert.ok(reviews.every(r => r.status === 200));
     assert.equal((await Promise.all(reviews.map(r => r.json()))).filter(r => r.created).length, 1);
-    const debit = { user_id: user, operation_key: `contact:${trip}`, delta: -1, kind: 'contact' };
+    const debit = { user_id: user, operation_key: `pub:${trip}`, delta: -1, kind: 'publication' };
     const debits = await Promise.all(Array.from({ length: 12 }, () => post('/internal/wallets/entry', debit)));
     assert.ok(debits.every(r => r.status === 200));
     assert.equal((await Promise.all(debits.map(r => r.json()))).filter(r => !r.repeated).length, 1);
@@ -69,7 +69,7 @@ test('PostgreSQL: avaliações, débito e webhook concorrentes mantêm efeito ú
     const { rows: ledgers } = await db.query('SELECT kind, count(*)::integer AS total FROM bubble_integrity.ledger WHERE bubble_user_id=$1 GROUP BY kind', [user]);
     const { rows: rated } = await db.query('SELECT count(*)::integer AS total FROM bubble_integrity.reviews WHERE bubble_trip_id=$1', [trip]);
     assert.equal(wallets[0].balance, 14);
-    assert.deepEqual(Object.fromEntries(ledgers.map(x => [x.kind, x.total])), { contact: 1, mercado_pago: 1 });
+    assert.deepEqual(Object.fromEntries(ledgers.map(x => [x.kind, x.total])), { publication: 1, mercado_pago: 1 });
     assert.equal(rated[0].total, 1);
   } finally {
     globalThis.fetch = originalFetch;
