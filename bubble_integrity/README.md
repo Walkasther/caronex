@@ -1,6 +1,16 @@
 # Integridade financeira do Caronex (Bubble + Neon)
 
-Este serviço é uma **proposta de migração em Development**. O Bubble ainda grava Avaliações e Transações diretamente. Publicar esta função por si só não altera o saldo usado pelo aplicativo, não elimina duplicatas no Bubble e não autoriza pagamentos reais.
+Este serviço está em **migração no Development**. O Bubble ainda grava Avaliações e Transações diretamente; a tela da carteira e as verificações prévias de saldo ainda leem o Bubble. Publicar esta função por si só não elimina duplicatas no Bubble e não autoriza pagamentos reais.
+
+## Estado do corte em Development (01/12/2026)
+
+- Os 11 saldos de teste do Bubble foram zerados por cinco Transações de correção, preservando o histórico. Os 11 Bubble User IDs foram provisionados com saldo zero na branch Neon `dev-bubble-integrity`; a branch padrão do Neon não foi alterada.
+- A função `caronexintegrity` foi implantada nessa branch com chave privada entre Neon e Bubble, `INTEGRITY_WRITES_ENABLED=true` e `MP_LIVE_MODE=false`. Não há token nem segredo do Mercado Pago configurados. O endpoint de pagamentos reais segue desligado.
+- O API Connector `Caronex Integridade Neon - Development` tem `Consultar saldo Neon` e `Registrar lancamento Neon` inicializados. Um crédito e uma reversão de teste passaram pelo conector; o saldo das 11 carteiras Neon permaneceu zero. Um teste externo paralelo com 12 requisições por operação comprovou um lançamento de cada tipo `publication`, `trip_refund` e `admin`; o usuário sintético foi removido após a conferência.
+- Os eventos Bubble `ev_publicar_viagem`, `ev_cancelar_viagem`, `ev_recuperar_publicacao`, `ev_ajuste_admin` e `ev_conta_motorista` receberam ação de lançamento no Neon **antes** da projeção Bubble. As projeções só ocorrem quando a chamada retorna um saldo. Os fluxos ainda precisam de teste ponta a ponta com as contas do aplicativo.
+- `Registrar Order Neon` e `Conciliar Order Neon` existem como definições, mas não foram inicializados nem ligados às recargas. Faltam as credenciais de teste do Mercado Pago. A leitura da carteira e a pré-validação de saldo permanecem no Bubble até todos os caminhos financeiros estarem ligados.
+
+**Não marcar a migração como concluída neste estado.** Não publicar estas edições em Live, nem ativar pagamentos reais.
 
 ## Arquitetura
 
@@ -11,7 +21,7 @@ Este serviço é uma **proposta de migração em Development**. O Bubble ainda g
 
 ## Ambiente isolado e testes
 
-Aplicar `schema.sql` apenas na branch de testes do Neon usando conexão direta. Para desenvolvimento local, definir `DATABASE_URL` de um PostgreSQL descartável, executar `npm ci`, `psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f schema.sql` e `npm test`. O teste de concorrência usa 12 requisições paralelas para avaliações, débitos e notificações; verifica uma avaliação, um débito e um crédito no banco. Sem `DATABASE_URL`, esse teste aparece como **SKIP**: nunca interpretar isso como concorrência aprovada.
+Aplicar `schema.sql` apenas na branch de testes do Neon usando conexão direta. Para uma branch criada com a versão antiga do ledger, aplicar `migrations/002_wallet_kinds.sql` depois de remover os lançamentos sintéticos `contact/refund`. Para desenvolvimento local, definir `DATABASE_URL` de um PostgreSQL descartável, executar `npm ci`, `psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f schema.sql` e `npm test`. O teste de concorrência em `npm test` usa 12 requisições paralelas para avaliações, débitos e notificações; verifica uma avaliação, um débito e um crédito no banco. Sem `DATABASE_URL`, esse teste aparece como **SKIP**: nunca interpretar isso como concorrência aprovada.
 
 O projeto Neon conectado chama-se `Caronex`; branch de trabalho `dev-bubble-integrity`. Mantenha a branch `production` fora dos testes e migrações até o corte ser aprovado.
 

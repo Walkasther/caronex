@@ -97,9 +97,11 @@ async function seed(data) {
 }
 
 async function wallet(userId) {
+  if (!validId(userId)) fail(400, 'Usuário inválido');
   const { rows } = await pool.query('SELECT balance FROM bubble_integrity.wallets WHERE bubble_user_id=$1', [userId]);
-  if (!rows.length) fail(404, 'Carteira ainda não migrada');
-  return { balance: rows[0].balance };
+  // New Bubble accounts have no entries yet. Reading zero does not create a
+  // record; the first authenticated ledger entry creates the wallet.
+  return { balance: rows[0]?.balance ?? 0 };
 }
 
 async function entry(data) {
@@ -111,13 +113,15 @@ async function entry(data) {
       || (data.kind === 'trip_refund' && data.delta <= 0)
       || (data.kind === 'bonus' && data.delta <= 0)) fail(400, 'Lançamento inválido');
   return transaction(async (db) => {
+    await db.query('INSERT INTO bubble_integrity.wallets(bubble_user_id,balance) VALUES($1,0) ON CONFLICT DO NOTHING', [data.user_id]);
     const locked = await db.query('SELECT balance FROM bubble_integrity.wallets WHERE bubble_user_id=$1 FOR UPDATE', [data.user_id]);
-    if (!locked.rows.length) fail(409, 'Carteira ainda não migrada');
     const previous = await db.query('SELECT * FROM bubble_integrity.ledger WHERE operation_key=$1', [data.operation_key]);
     if (previous.rows.length) {
       const old = previous.rows[0];
       if (old.bubble_user_id !== data.user_id || old.delta !== data.delta || old.kind !== data.kind) fail(409, 'Chave usada por outra operação');
-      return { balance: old.balance_after, repeated: true };
+      // A retry may arrive after other entries. Return the current wallet
+      // balance so a client never renders the historical balance_after.
+      return { balance: locked.rows[0].balance, repeated: true };
     }
     const balance = locked.rows[0].balance + data.delta;
     if (balance < 0) fail(402, 'Saldo insuficiente');
@@ -243,7 +247,9 @@ export default {
       }
       if (!path.startsWith('/internal/')) fail(404, 'Não encontrado');
       authenticate(request);
-      enabled();
+      // Authenticated reads remain available during a paused cutover; only
+      // mutations depend on the write-enable switch.
+      if (request.method !== 'GET') enabled();
       if (path === '/internal/wallets/seed' && request.method === 'POST') return response(await seed(await body(request)));
       if (path === '/internal/wallets/entry' && request.method === 'POST') return response(await entry(await body(request)));
       if (path === '/internal/reviews' && request.method === 'POST') return response(await review(await body(request)));

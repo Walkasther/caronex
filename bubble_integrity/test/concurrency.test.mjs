@@ -46,6 +46,10 @@ test('PostgreSQL: avaliações, débito e webhook concorrentes mantêm efeito ú
     const debits = await Promise.all(Array.from({ length: 12 }, () => post('/internal/wallets/entry', debit)));
     assert.ok(debits.every(r => r.status === 200));
     assert.equal((await Promise.all(debits.map(r => r.json()))).filter(r => !r.repeated).length, 1);
+    const admin = { user_id: user, operation_key: `admin:${trip}`, delta: 1, kind: 'admin' };
+    assert.equal((await post('/internal/wallets/entry', admin)).status, 200);
+    const retryAfterAdmin = await (await post('/internal/wallets/entry', debit)).json();
+    assert.deepEqual(retryAfterAdmin, { balance: 3, repeated: true });
     assert.equal((await post('/internal/orders', { recarga_id: recarga, order_id: orderId, reference: recarga,
       user_id: user, amount_brl: '12.00', credits: 12 })).status, 200);
 
@@ -68,8 +72,8 @@ test('PostgreSQL: avaliações, débito e webhook concorrentes mantêm efeito ú
     const { rows: wallets } = await db.query('SELECT balance FROM bubble_integrity.wallets WHERE bubble_user_id=$1', [user]);
     const { rows: ledgers } = await db.query('SELECT kind, count(*)::integer AS total FROM bubble_integrity.ledger WHERE bubble_user_id=$1 GROUP BY kind', [user]);
     const { rows: rated } = await db.query('SELECT count(*)::integer AS total FROM bubble_integrity.reviews WHERE bubble_trip_id=$1', [trip]);
-    assert.equal(wallets[0].balance, 14);
-    assert.deepEqual(Object.fromEntries(ledgers.map(x => [x.kind, x.total])), { publication: 1, mercado_pago: 1 });
+    assert.equal(wallets[0].balance, 15);
+    assert.deepEqual(Object.fromEntries(ledgers.map(x => [x.kind, x.total])), { publication: 1, admin: 1, mercado_pago: 1 });
     assert.equal(rated[0].total, 1);
   } finally {
     globalThis.fetch = originalFetch;
