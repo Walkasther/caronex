@@ -49,6 +49,15 @@ test('rotas financeiras falham fechadas sem configuração de migração', async
   }
 });
 
+test('saúde distingue carteira de pagamentos', async () => {
+  const response = await app.fetch(new Request('https://example.test/health'));
+  assert.equal(response.status, 200);
+  const health = await response.json();
+  assert.equal(typeof health.wallet_ready, 'boolean');
+  assert.equal(typeof health.payments_ready, 'boolean');
+  assert.equal(health.payments_ready && !health.wallet_ready, false);
+});
+
 test('tipos financeiros seguem publicação, estorno e bônus de teste', async () => {
   const previous = {
     key: process.env.BUBBLE_INTEGRATION_KEY,

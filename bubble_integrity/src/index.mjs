@@ -239,8 +239,12 @@ export default {
     try {
       const url = new URL(request.url);
       const path = url.pathname;
-      if (path === '/health' && request.method === 'GET')
-        return response({ ready: Boolean(process.env.DATABASE_URL && process.env.BUBBLE_INTEGRATION_KEY && process.env.INTEGRITY_WRITES_ENABLED === 'true') });
+      if (path === '/health' && request.method === 'GET') {
+        const walletReady = Boolean(process.env.DATABASE_URL && process.env.BUBBLE_INTEGRATION_KEY && process.env.INTEGRITY_WRITES_ENABLED === 'true');
+        const paymentsReady = walletReady && Boolean(process.env.MP_ACCESS_TOKEN && process.env.MP_WEBHOOK_SECRET
+          && ['true', 'false'].includes(process.env.MP_LIVE_MODE));
+        return response({ wallet_ready: walletReady, payments_ready: paymentsReady });
+      }
       if (path === '/webhooks/mercadopago/orders' && request.method === 'POST') {
         enabled();
         return response(await webhook(request, url));
