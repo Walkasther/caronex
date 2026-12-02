@@ -1,6 +1,7 @@
 import { createHash, createHmac, timingSafeEqual, randomUUID } from 'node:crypto';
 import pg from 'pg';
 import { attachDatabasePool } from '@neon/functions';
+import { parseTriggerDelivery } from '@neon/functions/triggers';
 
 const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL, max: 5 });
 if (process.env.DATABASE_URL) attachDatabasePool(pool);
@@ -334,15 +335,16 @@ async function paymentReview(id) {
   if(isIncident(order)) return reconcileIncident(id,order);
   return reconcile(id,order);
 }
-async function paymentSweep(data) {
+async function paymentSweep(data, { sandboxOnly = false } = {}) {
   const limit=Number.isInteger(data?.limit)?data.limit:10;
   if(limit<1||limit>30)fail(400,'Limite inválido');
   const {rows}=await pool.query(`
     WITH due AS (SELECT mp_order_id FROM bubble_integrity.payment_checks
-      WHERE next_attempt_at<=now() ORDER BY next_attempt_at FOR UPDATE SKIP LOCKED LIMIT $1)
+      WHERE next_attempt_at<=now() AND (NOT $2::boolean OR left(mp_order_id, 6) = 'ORDTST')
+      ORDER BY next_attempt_at FOR UPDATE SKIP LOCKED LIMIT $1)
     UPDATE bubble_integrity.payment_checks p SET attempts=attempts+1,
       next_attempt_at=now()+interval '10 minutes'
-    FROM due WHERE p.mp_order_id=due.mp_order_id RETURNING p.mp_order_id`,[limit]);
+    FROM due WHERE p.mp_order_id=due.mp_order_id RETURNING p.mp_order_id`,[limit,sandboxOnly]);
   const result=[];
   for(const row of rows){
     try{
@@ -406,6 +408,22 @@ export default {
       if (path === '/webhooks/mercadopago/orders' && request.method === 'POST') {
         enabled();
         return response(await webhook(request, url));
+      }
+      if (path === '/triggers/development/payment-sweep' && request.method === 'POST') {
+        if (!request.headers.has('x-neon-trigger-invocation-id')) fail(401, 'Agendamento não autorizado');
+        const delivery = parseTriggerDelivery({ headers: request.headers, body: await body(request) });
+        if (!delivery.ok || delivery.invocation.type !== 'schedule' ||
+            delivery.invocation.trigger.name !== 'caronex-dev-payment-sweep')
+          fail(401, 'Agendamento não autorizado');
+        if (process.env.MP_LIVE_MODE !== 'false') fail(503, 'Agendamento exclusivo do sandbox');
+        enabled();
+        const sweep = await paymentSweep({ limit: 10 }, { sandboxOnly: true });
+        const counts = {};
+        for (const item of sweep.results) counts[item.status] = (counts[item.status] ?? 0) + 1;
+        console.info('caronex scheduled payment sweep', {
+          invocation_id: delivery.invocation.invocationId, processed: sweep.processed, counts,
+        });
+        return response({ processed: sweep.processed, counts });
       }
       if (!path.startsWith('/internal/')) fail(404, 'Não encontrado');
       authenticate(request);
