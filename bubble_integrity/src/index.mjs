@@ -189,18 +189,21 @@ async function register(data) {
   const expected = cents(data.amount_brl);
   if (expected <= 0n) fail(400, 'Valor da recarga inválido');
   const providerOrder = await getOrder(data.order_id);
+  // Checkout Pro uses processing_mode=manual; direct Pix Orders use automatic.
+  // Persist channel server-side, never trust a client-provided credit-card label.
+  const checkoutChannel = providerOrder.processing_mode === 'manual' ? 'card' : 'pix';
   const expectedRow = { mp_order_id: data.order_id, external_reference: data.reference, amount_brl: data.amount_brl };
   if (!orderMatches(providerOrder, expectedRow)) fail(409, 'Order não corresponde à recarga');
   return transaction(async (db) => {
     await db.query(`INSERT INTO bubble_integrity.orders
-      (bubble_recarga_id,mp_order_id,external_reference,bubble_user_id,amount_brl,credits)
-      VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(bubble_recarga_id) DO NOTHING`,
+      (bubble_recarga_id,mp_order_id,external_reference,bubble_user_id,amount_brl,credits,checkout_channel)
+      VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(bubble_recarga_id) DO NOTHING`,
       [data.recarga_id, data.order_id, data.reference, data.user_id,
-        `${expected / 100n}.${String(expected % 100n).padStart(2, '0')}`, data.credits]);
+        `${expected / 100n}.${String(expected % 100n).padStart(2, '0')}`, data.credits, checkoutChannel]);
     const { rows } = await db.query('SELECT * FROM bubble_integrity.orders WHERE bubble_recarga_id=$1', [data.recarga_id]);
     const old = rows[0];
     if (old.mp_order_id !== data.order_id || old.external_reference !== data.reference
-        || old.bubble_user_id !== data.user_id || old.credits !== data.credits || cents(old.amount_brl) !== expected)
+        || old.bubble_user_id !== data.user_id || old.credits !== data.credits || cents(old.amount_brl) !== expected || old.checkout_channel !== checkoutChannel)
       fail(409, 'Recarga já vinculada a outros dados');
     return { state: old.state, recarga_id: data.recarga_id };
   });
@@ -219,6 +222,8 @@ async function reconcile(id) {
     if (order.state === 'reversed') return {status:'reversed'};
     if (order.state === 'credited') return { status: 'already_credited' };
     if (!isAccredited(providerOrder, order.amount_brl)) return { status: 'not_accredited' };
+    if (order.checkout_channel === 'card' && providerOrder.transactions?.payments?.[0]?.payment_method?.type !== 'credit_card')
+      return { status: 'payment_method_mismatch' };
     const owner = await db.query('SELECT balance FROM bubble_integrity.wallets WHERE bubble_user_id=$1 FOR UPDATE', [order.bubble_user_id]);
     if (!owner.rows.length) fail(409, 'Carteira ainda não migrada');
     const newBalance = owner.rows[0].balance + order.credits;
