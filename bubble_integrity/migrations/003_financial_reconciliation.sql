@@ -8,6 +8,9 @@ ALTER TABLE bubble_integrity.ledger DROP CONSTRAINT IF EXISTS ledger_kind_check;
 
 ALTER TABLE bubble_integrity.ledger ADD CONSTRAINT ledger_kind_check CHECK (kind IN ('publication','trip_refund','admin','bonus','mercado_pago','payment_reversal'));
 
+ALTER TABLE bubble_integrity.orders DROP CONSTRAINT IF EXISTS orders_state_check;
+ALTER TABLE bubble_integrity.orders ADD CONSTRAINT orders_state_check CHECK (state IN ('pending','credited','reversed'));
+
 CREATE TABLE IF NOT EXISTS bubble_integrity.projection_outbox (
   projection_key text PRIMARY KEY,
   entity_kind text NOT NULL CHECK (entity_kind IN ('ledger','review')),
