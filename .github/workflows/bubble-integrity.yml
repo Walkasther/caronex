@@ -42,5 +42,6 @@ jobs:
           if (res.status !== 200) process.exit(1); })'
         working-directory: bubble_integrity
       - run: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f bubble_integrity/schema.sql
+      - run: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f bubble_integrity/migrations/003_financial_reconciliation.sql
       - run: npm test
         working-directory: bubble_integrity
