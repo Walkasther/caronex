@@ -38,9 +38,9 @@ test('Checkout Pro card: nenhuma concessão por Pix, somente cartão acreditado 
     assert.equal(ledger[0].n,0);
     methodType='credit_card';
     result=await (await post('/internal/orders/'+orderId+'/reconcile',{})).json();
-    assert.equal(result.status,'credited');assert.equal(result.balance,10);
+    assert.equal(result.status,'credited');assert.equal(result.balance,10);assert.equal(result.balance_before,0);
     result=await (await post('/internal/orders/'+orderId+'/reconcile',{})).json();
-    assert.equal(result.status,'already_credited');
+    assert.deepEqual(result,{status:'already_credited',balance:10,balance_before:0});
     ({rows:ledger}=await db.query('SELECT COUNT(*)::integer AS n FROM bubble_integrity.ledger WHERE operation_key=$1',['mp:order:'+orderId]));
     assert.equal(ledger[0].n,1);
     const {rows:wallet}=await db.query('SELECT balance FROM bubble_integrity.wallets WHERE bubble_user_id=$1',[user]);
@@ -82,9 +82,9 @@ test('Checkout Pro débito: só concede após debit_card acreditado e sem duplic
     assert.equal(ledger[0].n,0);
     methodType='debit_card';
     result=await (await post('/internal/orders/'+orderId+'/reconcile',{})).json();
-    assert.equal(result.status,'credited');assert.equal(result.balance,10);
+    assert.equal(result.status,'credited');assert.equal(result.balance,10);assert.equal(result.balance_before,0);
     result=await (await post('/internal/orders/'+orderId+'/reconcile',{})).json();
-    assert.equal(result.status,'already_credited');
+    assert.deepEqual(result,{status:'already_credited',balance:10,balance_before:0});
     ({rows:ledger}=await db.query('SELECT COUNT(*)::integer AS n FROM bubble_integrity.ledger WHERE operation_key=$1',['mp:order:'+orderId]));
     assert.equal(ledger[0].n,1);
     const {rows:wallet}=await db.query('SELECT balance FROM bubble_integrity.wallets WHERE bubble_user_id=$1',[user]);
