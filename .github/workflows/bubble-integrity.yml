@@ -6,6 +6,8 @@ on:
       - 'app/api/v1/pagamentos.py'
       - '.github/workflows/bubble-integrity.yml'
   workflow_dispatch:
+permissions:
+  contents: write
 jobs:
   transactions:
     runs-on: ubuntu-latest
@@ -45,3 +47,21 @@ jobs:
       - run: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f bubble_integrity/migrations/003_financial_reconciliation.sql
       - run: npm test
         working-directory: bubble_integrity
+
+      - name: Build Neon deployment archive after successful tests
+        if: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
+        run: |
+          mkdir -p deploy_artifacts
+          cd bubble_integrity/dist
+          zip -q ../../deploy_artifacts/caronexintegrity.zip index.mjs handler.cjs
+          base64 -w0 ../../deploy_artifacts/caronexintegrity.zip > ../../deploy_artifacts/caronexintegrity.zip.b64
+          rm ../../deploy_artifacts/caronexintegrity.zip
+      - name: Store build artifact on PR branch (never main)
+        if: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
+        run: |
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git config user.name "github-actions[bot]"
+          git add deploy_artifacts/caronexintegrity.zip.b64
+          git diff --cached --quiet && exit 0
+          git commit -m "build: Neon deployment archive for verified CI"
+          git push origin HEAD:${{ github.head_ref }}
