@@ -244,12 +244,14 @@ async function reconcileIncident(orderId, providerOrder) {
     if (!result.rows.length) fail(404, 'Order não registrada');
     const order = result.rows[0];
     if (!orderMatches(providerOrder, order)) fail(409, 'Divergência de Order; revisão necessária');
+    if (order.state === 'reversed') return {status:'reversed',repeated:true};
     const final = isFinalReversal(providerOrder);
     const kind = providerOrder.status === 'charged_back' ? (final ? 'chargeback' : 'dispute')
       : providerOrder.status_detail === 'partially_refunded' ? 'partial_refund' : 'refund';
     await db.query("INSERT INTO bubble_integrity.payment_incidents(mp_order_id,incident_kind,provider_status,required_credits,description) VALUES($1,$2,$3,$4,$5) ON CONFLICT(mp_order_id) DO UPDATE SET incident_kind=EXCLUDED.incident_kind,provider_status=EXCLUDED.provider_status,updated_at=now()",
       [orderId,kind,providerOrder.status + ':' + providerOrder.status_detail,order.state === 'credited' ? order.credits : 0,'Incidente de pagamento validado com Mercado Pago; validar contestação e saldo.']);
-    if(order.state !== 'credited' || !final) {
+    if(order.state !== 'credited') return {status:'no_credit_to_reverse',incident:kind};
+    if(!final) {
       await db.query('UPDATE bubble_integrity.wallets SET restricted=true,restriction_reason=$2 WHERE bubble_user_id=$1',
         [order.bubble_user_id,'Incidente de pagamento: '+orderId]);
       return { status:'review_required', incident:kind, reversed_credits:0 };
