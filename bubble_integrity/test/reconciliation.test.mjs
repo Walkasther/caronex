@@ -73,7 +73,13 @@ test('refund, contestação, reembolso parcial e duplicidade: preservam saldo', 
   try {
     assert.equal((await post('/internal/wallets/seed',{user_id:user,balance:0})).status,200);
     assert.equal((await post('/internal/orders',{recarga_id:recarga,order_id:orderId,reference:recarga,user_id:user,amount_brl:'10.00',credits:10})).status,200);
+    const {rows:monitor}=await db.query('SELECT count(*)::int AS count FROM bubble_integrity.payment_checks WHERE mp_order_id=$1',[orderId]);
+    assert.equal(monitor[0].count,1,'every new Order must be included in periodic checks');
     assert.equal((await (await post('/internal/orders/'+orderId+'/reconcile',{})).json()).status,'credited');
+    state='partial';
+    assert.equal((await (await post('/internal/orders/'+orderId+'/reconcile',{})).json()).status,'review_required');
+    const {rows:partial}=await db.query('SELECT incident_kind FROM bubble_integrity.payment_incidents WHERE mp_order_id=$1',[orderId]);
+    assert.equal(partial[0].incident_kind,'partial_refund');
     state='dispute';
     assert.equal((await (await post('/internal/orders/'+orderId+'/reconcile',{})).json()).status,'review_required');
     assert.equal((await post('/internal/wallets/entry',{user_id:user,operation_key:'pub:'+nonce,delta:-1,kind:'publication'})).status,423);
