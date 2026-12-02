@@ -18,13 +18,14 @@ test('assinatura preserva maiúsculas do ID e rejeita valores ausentes ou altera
 test('somente order acreditada com valor e moeda corretos concede créditos', () => {
   const row = { mp_order_id: 'ORD1', external_reference: 'rec-1', amount_brl: '12.00' };
   const order = {
-    id: 'ORD1', external_reference: 'rec-1', currency_id: 'BRL', total_amount: '12.00',
+    id: 'ORD1', external_reference: 'rec-1', country_code: 'BRA', total_amount: '12.00',
     total_paid_amount: '12.00', status: 'processed', status_detail: 'accredited',
     transactions: { payments: [{ status: 'processed', status_detail: 'accredited', paid_amount: '12.00' }] },
   };
   assert.equal(internals.orderMatches(order, row), true);
   assert.equal(internals.isAccredited(order, row.amount_brl), true);
   assert.equal(internals.orderMatches({ ...order, currency_id: 'USD' }, row), false);
+  assert.equal(internals.orderMatches({ ...order, country_code: 'USA' }, row), false);
   assert.equal(internals.orderMatches({ ...order, external_reference: 'outra-recarga' }, row), false);
   assert.equal(internals.isAccredited({ ...order, status: 'rejected' }, row.amount_brl), false);
   assert.equal(internals.isAccredited({ ...order, total_paid_amount: '0.00' }, row.amount_brl), false);
