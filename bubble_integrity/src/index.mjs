@@ -222,7 +222,7 @@ async function reconcile(id) {
     if (order.state === 'reversed') return {status:'reversed'};
     if (order.state === 'credited') return { status: 'already_credited' };
     if (!isAccredited(providerOrder, order.amount_brl)) return { status: 'not_accredited' };
-    if (order.checkout_channel === 'card' && providerOrder.transactions?.payments?.[0]?.payment_method?.type !== 'credit_card')
+    if (order.checkout_channel === 'card' && !['credit_card', 'debit_card'].includes(providerOrder.transactions?.payments?.[0]?.payment_method?.type))
       return { status: 'payment_method_mismatch' };
     const owner = await db.query('SELECT balance FROM bubble_integrity.wallets WHERE bubble_user_id=$1 FOR UPDATE', [order.bubble_user_id]);
     if (!owner.rows.length) fail(409, 'Carteira ainda não migrada');
