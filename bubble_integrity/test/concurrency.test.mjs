@@ -24,7 +24,7 @@ test('PostgreSQL: avaliações, débito e webhook concorrentes mantêm efeito ú
     assert.equal(url, `https://api.mercadopago.com/v1/orders/${orderId}`);
     const approved = state === 'approved';
     return new Response(JSON.stringify({
-      id: orderId, external_reference: recarga, currency_id: 'BRL', total_amount: '12.00',
+      id: orderId, external_reference: recarga, country_code: 'BRA', total_amount: '12.00',
       total_paid_amount: approved ? '12.00' : '0.00',
       status: approved ? 'processed' : state,
       status_detail: approved ? 'accredited' : state,
