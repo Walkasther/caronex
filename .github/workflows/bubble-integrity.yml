@@ -59,9 +59,11 @@ jobs:
       - name: Store build artifact on PR branch (never main)
         if: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
         run: |
+          git fetch origin "${{ github.head_ref }}"
+          git checkout -B "${{ github.head_ref }}" "origin/${{ github.head_ref }}"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git config user.name "github-actions[bot]"
           git add deploy_artifacts/caronexintegrity.zip.b64
           git diff --cached --quiet && exit 0
           git commit -m "build: Neon deployment archive for verified CI"
-          git push origin HEAD:${{ github.head_ref }}
+          git push origin "${{ github.head_ref }}"
