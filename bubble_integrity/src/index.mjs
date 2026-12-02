@@ -221,7 +221,17 @@ async function reconcile(id) {
     const order = rows[0];
     if (!orderMatches(providerOrder, order)) fail(409, 'Divergência na Order; revisão necessária');
     if (order.state === 'reversed') return {status:'reversed'};
-    if (order.state === 'credited') return { status: 'already_credited' };
+    if (order.state === 'credited') {
+      // A later payment may already have moved the wallet. Return this order's
+      // immutable ledger balance so Bubble can project its historical row.
+      const entry = await db.query(
+        'SELECT delta,balance_after FROM bubble_integrity.ledger WHERE operation_key=$1 AND bubble_user_id=$2',
+        [`mp:order:${id}`, order.bubble_user_id]);
+      if (entry.rows.length !== 1 || entry.rows[0].delta !== order.credits)
+        fail(409, 'Lançamento da Order inconsistente');
+      return { status: 'already_credited', balance: entry.rows[0].balance_after,
+        balance_before: entry.rows[0].balance_after - entry.rows[0].delta };
+    }
     if (!isAccredited(providerOrder, order.amount_brl)) return { status: 'not_accredited' };
     if (order.checkout_channel === 'card' && !['credit_card', 'debit_card'].includes(providerOrder.transactions?.payments?.[0]?.payment_method?.type))
       return { status: 'payment_method_mismatch' };
@@ -232,7 +242,7 @@ async function reconcile(id) {
     await db.query(`INSERT INTO bubble_integrity.ledger(operation_key,bubble_user_id,delta,balance_after,kind)
       VALUES($1,$2,$3,$4,'mercado_pago')`, [`mp:order:${id}`, order.bubble_user_id, order.credits, newBalance]);
     await db.query("UPDATE bubble_integrity.orders SET state='credited',credited_at=now() WHERE bubble_recarga_id=$1", [order.bubble_recarga_id]);
-    return { status: 'credited', balance: newBalance };
+    return { status: 'credited', balance: newBalance, balance_before: owner.rows[0].balance };
   });
 }
 

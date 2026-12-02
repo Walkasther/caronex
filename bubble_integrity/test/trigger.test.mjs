@@ -38,6 +38,7 @@ test('an approved sandbox order is credited once across two scheduled checks', a
   };
   let balance = 4;
   let grants = 0;
+  let grantBalance;
   const env = { MP_LIVE_MODE: 'false', MP_ACCESS_TOKEN: 'fixturecredential1234', INTEGRITY_WRITES_ENABLED: 'true' };
   const prior = Object.fromEntries(Object.keys(env).map(k => [k, process.env[k]]));
   Object.assign(process.env, env);
@@ -63,11 +64,16 @@ test('an approved sandbox order is credited once across two scheduled checks', a
     async query(sql, params) {
       if (['BEGIN', 'COMMIT'].includes(sql)) return { rows: [] };
       if (sql.includes('FROM bubble_integrity.orders')) return { rows: [order] };
+      if (sql.includes('SELECT delta,balance_after FROM bubble_integrity.ledger')) {
+        assert.deepEqual(params, ['mp:order:ORDTSTFIXTURE', 'fixture-wallet']);
+        return { rows: [{ delta: 10, balance_after: grantBalance }] };
+      }
       if (sql.includes('SELECT balance')) return { rows: [{ balance }] };
       if (sql.startsWith('UPDATE bubble_integrity.wallets')) balance = params[0];
       else if (sql.startsWith('INSERT INTO bubble_integrity.ledger')) {
         assert.equal(params[0], 'mp:order:ORDTSTFIXTURE');
         grants += 1;
+        grantBalance = params[3];
       } else if (sql.startsWith('UPDATE bubble_integrity.orders')) order.state = 'credited';
       else throw new Error('Unexpected query');
       return { rows: [] };
@@ -81,8 +87,10 @@ test('an approved sandbox order is credited once across two scheduled checks', a
   });
   const first = await handler.fetch(makeRequest('fixture-invocation1'));
   assert.deepEqual(await first.json(), { processed: 1, counts: { credited: 1 } });
+  balance = 99; // Another operation moved the wallet after this payment.
   const repeated = await handler.fetch(makeRequest('fixture-invocation2'));
   assert.deepEqual(await repeated.json(), { processed: 1, counts: { already_credited: 1 } });
   assert.equal(grants, 1);
-  assert.equal(balance, 14);
+  assert.equal(grantBalance, 14);
+  assert.equal(balance, 99);
 });
