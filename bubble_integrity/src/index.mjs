@@ -47,7 +47,9 @@ function cents(value) {
 function orderMatches(order, row) {
   return order?.id === row.mp_order_id
     && order.external_reference === row.external_reference
-    && order.currency_id === 'BRL'
+    && order.country_code === 'BRA'
+    && (order.currency_id == null || order.currency_id === 'BRL')
+    && (order.currency == null || order.currency === 'BRL')
     && cents(order.total_amount) === cents(row.amount_brl);
 }
 
@@ -71,6 +73,29 @@ async function getOrder(id) {
   } catch { fail(502, 'Falha ao consultar o Mercado Pago'); }
   if (!response.ok) fail(502, 'Order indisponível no Mercado Pago');
   try { return await response.json(); } catch { fail(502, 'Resposta inválida do Mercado Pago'); }
+}
+
+async function findOrderByReference(reference) {
+  if (!/^[-_A-Za-z0-9]{1,64}$/.test(reference)) fail(400, 'Referência inválida');
+  const end = new Date();
+  const begin = new Date(end.getTime() - 24 * 60 * 60 * 1000);
+  const query = new URLSearchParams({ begin_date: begin.toISOString(), end_date: end.toISOString(), external_reference: reference });
+  let result;
+  try {
+    result = await fetch(`https://api.mercadopago.com/v1/orders?${query}`, {
+      headers: { Authorization: `Bearer ${secret('MP_ACCESS_TOKEN')}` }, signal: AbortSignal.timeout(8000),
+    });
+  } catch { fail(502, 'Falha ao buscar Order no Mercado Pago'); }
+  if (!result.ok) fail(502, 'Busca de Order indisponível');
+  const payload = await result.json();
+  const candidates = Array.isArray(payload?.results) ? payload.results :
+    Array.isArray(payload?.elements) ? payload.elements : Array.isArray(payload?.data) ? payload.data : [];
+  const matches = candidates.filter(order => order.external_reference === reference && /^[-_A-Za-z0-9]{1,80}$/.test(order.id));
+  if (matches.length !== 1) fail(409, 'Order não localizada de modo inequívoco');
+  const order = await getOrder(matches[0].id);
+  return { order_id: order.id, reference: order.external_reference, country_code: order.country_code ?? null,
+    currency: order.currency ?? null, currency_id: order.currency_id ?? null, total_amount: order.total_amount,
+    status: order.status, status_detail: order.status_detail };
 }
 
 async function transaction(fn) {
@@ -265,6 +290,8 @@ export default {
         return response(await summary(decodeURIComponent(match[1])));
       if (request.method === 'POST' && (match = /^\/internal\/orders\/([^/]+)\/reconcile$/.exec(path)))
         return response(await reconcile(decodeURIComponent(match[1])));
+      if (path === '/internal/orders/find' && request.method === 'GET')
+        return response(await findOrderByReference(url.searchParams.get('reference')));
       fail(404, 'Não encontrado');
     } catch (error) {
       if (error instanceof HttpError) return response({ error: error.message }, error.status);
