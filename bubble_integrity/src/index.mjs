@@ -236,6 +236,12 @@ async function reconcile(id) {
     if (!isAccredited(providerOrder, order.amount_brl)) return { status: 'not_accredited' };
     if (order.checkout_channel === 'card' && !['credit_card', 'debit_card'].includes(providerOrder.transactions?.payments?.[0]?.payment_method?.type))
       return { status: 'payment_method_mismatch' };
+    // Development uses new test accounts with no legacy balance to import.
+    // Live keeps the migration guard until onboarding provisions wallets.
+    if (process.env.MP_LIVE_MODE === 'false' && id.startsWith('ORDTST')) {
+      await db.query(`INSERT INTO bubble_integrity.wallets(bubble_user_id,balance)
+        VALUES($1,0) ON CONFLICT(bubble_user_id) DO NOTHING`, [order.bubble_user_id]);
+    }
     const owner = await db.query('SELECT balance FROM bubble_integrity.wallets WHERE bubble_user_id=$1 FOR UPDATE', [order.bubble_user_id]);
     if (!owner.rows.length) fail(409, 'Carteira ainda não migrada');
     const newBalance = owner.rows[0].balance + order.credits;
