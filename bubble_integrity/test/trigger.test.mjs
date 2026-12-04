@@ -69,7 +69,9 @@ test('an approved sandbox order is credited once across two scheduled checks', a
         return { rows: [{ delta: 10, balance_after: grantBalance }] };
       }
       if (sql.includes('SELECT balance')) return { rows: [{ balance }] };
-      if (sql.startsWith('UPDATE bubble_integrity.wallets')) balance = params[0];
+      if (sql.startsWith('INSERT INTO bubble_integrity.wallets')) {
+        assert.deepEqual(params, [order.bubble_user_id]);
+      } else if (sql.startsWith('UPDATE bubble_integrity.wallets')) balance = params[0];
       else if (sql.startsWith('INSERT INTO bubble_integrity.ledger')) {
         assert.equal(params[0], 'mp:order:ORDTSTFIXTURE');
         grants += 1;
