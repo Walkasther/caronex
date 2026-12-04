@@ -2,6 +2,7 @@ import { createHash, createHmac, timingSafeEqual, randomUUID } from 'node:crypto
 import pg from 'pg';
 import { attachDatabasePool } from '@neon/functions';
 import { parseTriggerDelivery } from '@neon/functions/triggers';
+import { deliverProjection } from './projection-delivery.mjs';
 
 const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL, max: 5 });
 if (process.env.DATABASE_URL) attachDatabasePool(pool);
@@ -196,6 +197,15 @@ async function register(data) {
   const expectedRow = { mp_order_id: data.order_id, external_reference: data.reference, amount_brl: data.amount_brl };
   if (!orderMatches(providerOrder, expectedRow)) fail(409, 'Order não corresponde à recarga');
   return transaction(async (db) => {
+    // The Order references a wallet even while pending. Only Development
+    // sandbox registrations may initialize a wallet without live migration.
+    if (process.env.MP_LIVE_MODE === 'false' && data.order_id.startsWith('ORDTST')) {
+      await db.query(`INSERT INTO bubble_integrity.wallets(bubble_user_id,balance)
+        VALUES($1,0) ON CONFLICT(bubble_user_id) DO NOTHING`, [data.user_id]);
+    } else {
+      const wallet = await db.query('SELECT 1 FROM bubble_integrity.wallets WHERE bubble_user_id=$1', [data.user_id]);
+      if (!wallet.rows.length) fail(409, 'Carteira ainda não migrada');
+    }
     await db.query(`INSERT INTO bubble_integrity.orders
       (bubble_recarga_id,mp_order_id,external_reference,bubble_user_id,amount_brl,credits,checkout_channel)
       VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(bubble_recarga_id) DO NOTHING`,
@@ -293,9 +303,12 @@ async function reconcileIncident(orderId, providerOrder) {
 }
 
 async function claimProjections(data) {
+  if (process.env.BUBBLE_PROJECTION_DELIVERY_ENABLED === 'true') {
+    fail(409, 'Fila gerenciada pelo consumidor agendado');
+  }
   const limit = Number.isInteger(data?.limit) ? data.limit : 20;
   if(limit < 1 || limit > 50) fail(400,'Limite inválido');
-  const token = crypto.randomUUID();
+  const token = randomUUID();
   return transaction(async db => {
     const {rows} = await db.query(`
       WITH due AS (
@@ -313,6 +326,116 @@ async function claimProjections(data) {
     return {items:rows};
   });
 }
+
+function deliveryEnabled() {
+  if (process.env.MP_LIVE_MODE !== 'false' ||
+      process.env.BUBBLE_PROJECTION_DELIVERY_ENABLED !== 'true') {
+    fail(503, 'Projeção automática Development desativada');
+  }
+  enabled();
+}
+
+const hashTicket = ticket => createHash('sha256').update(ticket).digest('hex');
+
+const emptyDelivery = {
+  valid: false, projection_key: '', entity_kind: '', kind: '', operation_key: '',
+  user_id: '', recarga_id: '', delta: 0, balance_after: 0, balance_before: 0,
+  trip_id: '', author_id: '', subject_id: '', stars: 0, comment: '', bubble_key: '',
+};
+
+async function claimDelivery() {
+  const deliveryTicket = randomUUID();
+  const token = randomUUID();
+  return transaction(async db => {
+    await db.query(`
+      UPDATE bubble_integrity.projection_outbox
+      SET status='dead', claim_token=NULL, lease_until=NULL,
+          delivery_ticket_hash=NULL, last_error='Limite de tentativas após expiração do lease',
+          updated_at=now()
+      WHERE status='leased' AND lease_until<now() AND attempts>=15
+    `);
+    const { rows } = await db.query(`
+      WITH due AS (
+        SELECT projection_key FROM bubble_integrity.projection_outbox
+        WHERE attempts<15 AND (
+          (status='pending' AND next_attempt_at<=now()) OR
+          (status='leased' AND lease_until<now())
+        )
+        ORDER BY next_attempt_at, created_at, projection_key
+        FOR UPDATE SKIP LOCKED LIMIT 1
+      )
+      UPDATE bubble_integrity.projection_outbox p SET
+        status='leased', claim_token=$1, lease_until=now()+interval '3 minutes',
+        delivery_ticket_hash=$2, delivery_redeemed_at=NULL,
+        attempts=attempts+1, updated_at=now()
+      FROM due WHERE p.projection_key=due.projection_key
+      RETURNING p.projection_key, p.claim_token
+    `, [token, hashTicket(deliveryTicket)]);
+    return rows[0] && { ...rows[0], delivery_ticket: deliveryTicket };
+  });
+}
+
+async function redeemDelivery(data) {
+  if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(data?.ticket ?? '')) {
+    return emptyDelivery;
+  }
+  deliveryEnabled();
+  const { rows } = await pool.query(`
+    UPDATE bubble_integrity.projection_outbox p
+    SET delivery_redeemed_at=now(), updated_at=now()
+    WHERE delivery_ticket_hash=$1 AND status='leased' AND lease_until>now()
+      AND delivery_redeemed_at IS NULL
+    RETURNING projection_key, entity_kind, payload
+  `, [hashTicket(data.ticket)]);
+  if (!rows.length) return emptyDelivery;
+  const item = rows[0];
+  const p = item.payload;
+  return {
+    valid: true,
+    projection_key: item.projection_key,
+    entity_kind: item.entity_kind,
+    kind: p.kind ?? '',
+    operation_key: p.operation_key ?? '',
+    user_id: p.user_id ?? '',
+    recarga_id: p.recarga_id ?? '',
+    delta: p.delta ?? 0,
+    balance_after: p.balance_after ?? 0,
+    balance_before: (p.balance_after ?? 0) - (p.delta ?? 0),
+    trip_id: p.trip_id ?? '',
+    author_id: p.author_id ?? '',
+    subject_id: p.subject_id ?? '',
+    stars: p.stars ?? 0,
+    comment: p.comment ?? '',
+    bubble_key: p.bubble_key ?? '',
+  };
+}
+
+async function projectionSweep() {
+  deliveryEnabled();
+  const counts = {};
+  for (let i = 0; i < 8; i++) {
+    const item = await claimDelivery();
+    if (!item) break;
+    const result = await deliverProjection(item, {
+      redeemProof: async () => {
+        const { rows } = await pool.query(`
+          SELECT 1 FROM bubble_integrity.projection_outbox
+          WHERE projection_key=$1 AND claim_token=$2 AND delivery_redeemed_at IS NOT NULL
+        `, [item.projection_key, item.claim_token]);
+        return rows.length === 1;
+      },
+      finish: (ok, value) => finishProjection({
+        projection_key: item.projection_key,
+        claim_token: item.claim_token,
+        ...(ok ? { bubble_thing_id: value } : { error: value }),
+      }, ok),
+    });
+    counts[result.status] = (counts[result.status] ?? 0) + 1;
+  }
+  console.info('caronex scheduled projection sweep', { counts });
+  return { counts };
+}
+
 async function finishProjection(data, ok) {
   if (!validId(data?.projection_key,240) || !validId(data?.claim_token,120)) fail(400,'Confirmação inválida');
   return transaction(async db => {
@@ -340,10 +463,17 @@ async function projectionStatus(key){
   const {rows}=await pool.query('SELECT projection_key,status,attempts,bubble_thing_id,last_error,next_attempt_at FROM bubble_integrity.projection_outbox WHERE projection_key=$1',[key]);
   return rows[0]??{status:'not_found'};
 }
-async function paymentReview(id) {
+const providerLabel = value => typeof value === 'string' && /^[a-z0-9_]{1,80}$/.test(value) ? value : null;
+
+async function paymentReview(id, { withProviderState = false } = {}) {
   const order = await getOrder(id);
-  if(isIncident(order)) return reconcileIncident(id,order);
-  return reconcile(id,order);
+  const outcome = isIncident(order) ? await reconcileIncident(id,order) : await reconcile(id,order);
+  if (!withProviderState || outcome.status !== 'not_accredited') return outcome;
+  return {
+    ...outcome,
+    provider_status: providerLabel(order.status),
+    provider_detail: providerLabel(order.status_detail),
+  };
 }
 async function paymentSweep(data, { sandboxOnly = false } = {}) {
   const limit=Number.isInteger(data?.limit)?data.limit:10;
@@ -358,9 +488,11 @@ async function paymentSweep(data, { sandboxOnly = false } = {}) {
   const result=[];
   for(const row of rows){
     try{
-      const outcome=await paymentReview(row.mp_order_id);
+      const outcome=await paymentReview(row.mp_order_id, { withProviderState: true });
+      const providerState = outcome.provider_status && outcome.provider_detail
+        ? `${outcome.provider_status}:${outcome.provider_detail}` : outcome.status;
       await pool.query("UPDATE bubble_integrity.payment_checks SET attempts=0,last_checked_at=now(),last_error=NULL,last_provider_status=$2,next_attempt_at=now()+interval '4 hours' WHERE mp_order_id=$1",
-        [row.mp_order_id,outcome.status]);
+        [row.mp_order_id,providerState]);
       result.push({order_id:row.mp_order_id,status:outcome.status});
     }catch(error){
       await pool.query("UPDATE bubble_integrity.payment_checks SET last_error=$2,next_attempt_at=now()+(LEAST(1440,POWER(2,LEAST(attempts,10))::int*5)*interval '1 minute') WHERE mp_order_id=$1",
@@ -369,6 +501,37 @@ async function paymentSweep(data, { sandboxOnly = false } = {}) {
     }
   }
   return {processed:result.length,results:result};
+}
+
+async function auditPendingSandbox() {
+  if (process.env.MP_LIVE_MODE !== 'false') fail(503, 'Consulta exclusiva do sandbox');
+  const { rows } = await pool.query(`
+    SELECT mp_order_id, external_reference, amount_brl, checkout_channel
+    FROM bubble_integrity.orders
+    WHERE state='pending' AND left(mp_order_id, 6)='ORDTST'
+    ORDER BY mp_order_id LIMIT 25
+  `);
+  const results = await Promise.all(rows.map(async row => {
+    const key = { order_id: row.mp_order_id, channel: row.checkout_channel };
+    try {
+      const order = await getOrder(row.mp_order_id);
+      if (!orderMatches(order, row)) return { ...key, result: 'provider_mismatch' };
+      return {
+        ...key,
+        result: 'verified',
+        provider_status: providerLabel(order.status),
+        provider_detail: providerLabel(order.status_detail),
+        payments: Array.isArray(order.transactions?.payments)
+          ? order.transactions.payments.slice(0, 8).map(p => ({
+              status: providerLabel(p.status), detail: providerLabel(p.status_detail),
+            }))
+          : [],
+      };
+    } catch (error) {
+      return { ...key, result: error?.status === 409 ? 'provider_mismatch' : 'provider_unavailable' };
+    }
+  }));
+  return { results };
 }
 
 function verifySignature(signature, requestId, dataId) {
@@ -435,6 +598,15 @@ export default {
         });
         return response({ processed: sweep.processed, counts });
       }
+      if (path === '/triggers/development/projection-sweep' && request.method === 'POST') {
+        if (!request.headers.has('x-neon-trigger-invocation-id')) fail(401, 'Agendamento não autorizado');
+        const delivery = parseTriggerDelivery({ headers: request.headers, body: await body(request) });
+        if (!delivery.ok || delivery.invocation.type !== 'schedule' ||
+            delivery.invocation.trigger.name !== 'caronex-dev-projection-sweep') {
+          fail(401, 'Agendamento não autorizado');
+        }
+        return response(await projectionSweep());
+      }
       if (!path.startsWith('/internal/')) fail(404, 'Não encontrado');
       authenticate(request);
       // Authenticated reads remain available during a paused cutover; only
@@ -443,6 +615,7 @@ export default {
       if (path === '/internal/projections/claim' && request.method === 'POST') return response(await claimProjections(await body(request)));
       if (path === '/internal/projections/ack' && request.method === 'POST') return response(await finishProjection(await body(request),true));
       if (path === '/internal/projections/nack' && request.method === 'POST') return response(await finishProjection(await body(request),false));
+      if (path === '/internal/projections/redeem' && request.method === 'POST') return response(await redeemDelivery(await body(request)));
       if (path === '/internal/payments/sweep' && request.method === 'POST') return response(await paymentSweep(await body(request)));
       if (path === '/internal/wallets/seed' && request.method === 'POST') return response(await seed(await body(request)));
       if (path === '/internal/wallets/entry' && request.method === 'POST') return response(await entry(await body(request)));
@@ -458,6 +631,8 @@ export default {
         return response(await reconcile(decodeURIComponent(match[1])));
       if (path === '/internal/orders/find' && request.method === 'GET')
         return response(await findOrderByReference(url.searchParams.get('reference')));
+      if (path === '/internal/payments/pending-sandbox-audit' && request.method === 'GET')
+        return response(await auditPendingSandbox());
       fail(404, 'Não encontrado');
     } catch (error) {
       if (error instanceof HttpError) return response({ error: error.message }, error.status);
