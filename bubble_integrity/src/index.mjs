@@ -197,6 +197,15 @@ async function register(data) {
   const expectedRow = { mp_order_id: data.order_id, external_reference: data.reference, amount_brl: data.amount_brl };
   if (!orderMatches(providerOrder, expectedRow)) fail(409, 'Order não corresponde à recarga');
   return transaction(async (db) => {
+    // The Order references a wallet even while pending. Only Development
+    // sandbox registrations may initialize a wallet without live migration.
+    if (process.env.MP_LIVE_MODE === 'false' && data.order_id.startsWith('ORDTST')) {
+      await db.query(`INSERT INTO bubble_integrity.wallets(bubble_user_id,balance)
+        VALUES($1,0) ON CONFLICT(bubble_user_id) DO NOTHING`, [data.user_id]);
+    } else {
+      const wallet = await db.query('SELECT 1 FROM bubble_integrity.wallets WHERE bubble_user_id=$1', [data.user_id]);
+      if (!wallet.rows.length) fail(409, 'Carteira ainda não migrada');
+    }
     await db.query(`INSERT INTO bubble_integrity.orders
       (bubble_recarga_id,mp_order_id,external_reference,bubble_user_id,amount_brl,credits,checkout_channel)
       VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(bubble_recarga_id) DO NOTHING`,
@@ -236,12 +245,6 @@ async function reconcile(id) {
     if (!isAccredited(providerOrder, order.amount_brl)) return { status: 'not_accredited' };
     if (order.checkout_channel === 'card' && !['credit_card', 'debit_card'].includes(providerOrder.transactions?.payments?.[0]?.payment_method?.type))
       return { status: 'payment_method_mismatch' };
-    // Development uses new test accounts with no legacy balance to import.
-    // Live keeps the migration guard until onboarding provisions wallets.
-    if (process.env.MP_LIVE_MODE === 'false' && id.startsWith('ORDTST')) {
-      await db.query(`INSERT INTO bubble_integrity.wallets(bubble_user_id,balance)
-        VALUES($1,0) ON CONFLICT(bubble_user_id) DO NOTHING`, [order.bubble_user_id]);
-    }
     const owner = await db.query('SELECT balance FROM bubble_integrity.wallets WHERE bubble_user_id=$1 FOR UPDATE', [order.bubble_user_id]);
     if (!owner.rows.length) fail(409, 'Carteira ainda não migrada');
     const newBalance = owner.rows[0].balance + order.credits;
