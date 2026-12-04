@@ -44,6 +44,10 @@ test('chargeback, crédito consumido e falha temporária preservam o ledger', {
       recarga_id: recarga, order_id: orderId, reference: recarga, user_id: wallet,
       amount_brl: '10.00', credits: 10,
     })).status, 200);
+    const before = (await db.query(
+      'SELECT balance FROM bubble_integrity.wallets WHERE bubble_user_id=$1', [wallet],
+    )).rows[0];
+    assert.equal(before.balance, 0);
     const reconcile = () => post('/internal/orders/' + orderId + '/reconcile', {});
     const first = await Promise.all([reconcile(), reconcile()]);
     assert.deepEqual((await Promise.all(first.map(r => r.json()))).map(r => r.status).sort(),
