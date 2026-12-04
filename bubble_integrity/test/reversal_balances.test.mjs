@@ -40,13 +40,14 @@ test('chargeback, crédito consumido e falha temporária preservam o ledger', {
       },
     };
     orders.set(orderId, order);
-    assert.equal((await post('/internal/wallets/seed', { user_id: wallet, balance: 0 })).status, 200);
     assert.equal((await post('/internal/orders', {
       recarga_id: recarga, order_id: orderId, reference: recarga, user_id: wallet,
       amount_brl: '10.00', credits: 10,
     })).status, 200);
     const reconcile = () => post('/internal/orders/' + orderId + '/reconcile', {});
-    assert.equal((await (await reconcile()).json()).status, 'credited');
+    const first = await Promise.all([reconcile(), reconcile()]);
+    assert.deepEqual((await Promise.all(first.map(r => r.json()))).map(r => r.status).sort(),
+      ['already_credited', 'credited']);
     if (spent > 0) {
       assert.equal((await post('/internal/wallets/entry', {
         user_id: wallet, operation_key: 'pub:qa-' + id, kind: 'publication', delta: -spent,
