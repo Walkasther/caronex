@@ -19,9 +19,12 @@ test('PostgreSQL: avaliações, débito e webhook concorrentes mantêm efeito ú
   const orderId = `ORD${nonce.toUpperCase()}`;
   const headers = { 'x-integration-key': process.env.BUBBLE_INTEGRATION_KEY };
   let state = 'pending';
+  let providerOverride = {};
+  let providerUnavailable = false;
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async (url) => {
-    assert.equal(url, `https://api.mercadopago.com/v1/orders/${orderId}`);
+    if (url !== `https://api.mercadopago.com/v1/orders/${orderId}` || providerUnavailable)
+      return new Response(null, { status: 503 });
     const approved = state === 'approved';
     return new Response(JSON.stringify({
       id: orderId, external_reference: recarga, country_code: 'BRA', total_amount: '12.00',
@@ -30,6 +33,7 @@ test('PostgreSQL: avaliações, débito e webhook concorrentes mantêm efeito ú
       status_detail: approved ? 'accredited' : state,
       transactions: { payments: [{ status: approved ? 'processed' : state,
         status_detail: approved ? 'accredited' : state, paid_amount: approved ? '12.00' : '0.00' }] },
+      ...providerOverride,
     }), { status: 200 });
   };
   const post = (path, data, extraHeaders = headers) => app.fetch(new Request(`https://test.local${path}`, {
@@ -60,15 +64,38 @@ test('PostgreSQL: avaliações, débito e webhook concorrentes mantêm efeito ú
     const signed = { 'x-request-id': requestId, 'x-signature': `ts=${ts},v1=${hash}` };
     const event = { type: 'order', data: { id: orderId }, live_mode: false };
     const route = `/webhooks/mercadopago/orders?data.id=${orderId}`;
+    assert.equal((await post(route, event, {})).status, 401);
     assert.equal((await post(route, event, { ...signed, 'x-signature': `ts=${ts},v1=${'0'.repeat(64)}` })).status, 401);
+    assert.equal((await post(route, { ...event, live_mode: true }, signed)).status, 400);
     assert.equal((await (await post(route, event, signed)).json()).status, 'not_accredited');
     state = 'rejected';
     assert.equal((await (await post(route, event, signed)).json()).status, 'not_accredited');
+    state = 'canceled';
+    providerOverride = { status_detail: 'expired' };
+    assert.equal((await (await post(route, event, signed)).json()).status, 'not_accredited');
     state = 'approved';
-    const notifications = await Promise.all(Array.from({ length: 12 }, () => post(route, event, signed)));
+    for (const mismatch of [
+      { external_reference: 'different-reference' },
+      { total_amount: '11.99' },
+      { currency: 'USD' },
+    ]) {
+      providerOverride = mismatch;
+      assert.equal((await post(route, event, signed)).status, 409);
+    }
+    providerOverride = {};
+    providerUnavailable = true;
+    assert.equal((await post(route, event, signed)).status, 502);
+    providerUnavailable = false;
+    const notifications = await Promise.all([
+      ...Array.from({ length: 10 }, () => post(route, event, signed)),
+      post('/internal/orders/'+orderId+'/reconcile', {}),
+      post('/internal/orders/'+orderId+'/reconcile', {}),
+    ]);
     assert.ok(notifications.every(r => r.status === 200));
     assert.equal((await Promise.all(notifications.map(r => r.json()))).filter(r => r.status === 'credited').length, 1);
     assert.equal((await (await post(route, event, signed)).json()).status, 'already_credited');
+    state = 'pending';
+    assert.equal((await (await post(route, { ...event, action: 'order.created' }, signed)).json()).status, 'already_credited');
     const { rows: wallets } = await db.query('SELECT balance FROM bubble_integrity.wallets WHERE bubble_user_id=$1', [user]);
     const { rows: ledgers } = await db.query('SELECT kind, count(*)::integer AS total FROM bubble_integrity.ledger WHERE bubble_user_id=$1 GROUP BY kind', [user]);
     const { rows: rated } = await db.query('SELECT count(*)::integer AS total FROM bubble_integrity.reviews WHERE bubble_trip_id=$1', [trip]);
