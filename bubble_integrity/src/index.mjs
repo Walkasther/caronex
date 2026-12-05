@@ -618,6 +618,35 @@ export default {
       if (path === '/internal/projections/redeem' && request.method === 'POST') return response(await redeemDelivery(await body(request)));
       if (path === '/internal/payments/sweep' && request.method === 'POST') return response(await paymentSweep(await body(request)));
       if (path === '/internal/wallets/seed' && request.method === 'POST') return response(await seed(await body(request)));
+      // The authenticated Bubble backend derives every field from server-side
+      // records (ownership, route, consent, capacity and administrator tariff).
+      // SQL reserves groups before opening chats, then debits only at conversion.
+      if (path === '/internal/group-packages/contract' && request.method === 'POST') {
+        if (process.env.MP_LIVE_MODE !== 'false') fail(503, 'Pacotes em homologação exclusiva do Development');
+        const data = await body(request);
+        const blank = { status:'rejected', repeated:false, trip_id:'', credits:0,
+          seats:0, balance_before:0, balance_after:0, ledger_key:'', error:'' };
+        if (data?.mode === 'schema_probe') {
+          return response({...blank,status:'schema_probe',trip_id:'schema_probe',ledger_key:'schema_probe'});
+        }
+        const queries = {
+          reserve:'SELECT bubble_integrity.reserve_group_package($1::jsonb) AS result',
+          contract:'SELECT bubble_integrity.contract_confirmed_group_package($1::jsonb) AS result',
+          release:'SELECT bubble_integrity.release_group_package($1::jsonb) AS result'
+        };
+        if (!Object.hasOwn(queries,data?.mode)) fail(400,'Modo de contratação inválido');
+        try {
+          const result = await pool.query(queries[data.mode], [JSON.stringify(data)]);
+          return response({...blank,...result.rows[0].result});
+        } catch (error) {
+          // No write is committed on conflict or validation failure.
+          if (['22023','22P02','22007','22008','23505','23503'].includes(error?.code)) {
+            return response({...blank,trip_id:typeof data?.trip_id==='string'?data.trip_id:'',
+              error:error.code==='23505'?'Pacote já reservado ou contratado; atualize os dados.':'Dados, confirmações, capacidade ou saldo inválidos.'});
+          }
+          throw error;
+        }
+      }
       if (path === '/internal/wallets/entry' && request.method === 'POST') return response(await entry(await body(request)));
       if (path === '/internal/reviews' && request.method === 'POST') return response(await review(await body(request)));
       if (path === '/internal/orders' && request.method === 'POST') return response(await register(await body(request)));
