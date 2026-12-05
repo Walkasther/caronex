@@ -618,6 +618,33 @@ export default {
       if (path === '/internal/projections/redeem' && request.method === 'POST') return response(await redeemDelivery(await body(request)));
       if (path === '/internal/payments/sweep' && request.method === 'POST') return response(await paymentSweep(await body(request)));
       if (path === '/internal/wallets/seed' && request.method === 'POST') return response(await seed(await body(request)));
+      // Group packages: only the authenticated Bubble backend may submit
+      // snapshots. It must verify route, vehicle ownership, each proposal,
+      // passenger consent, seat quantities and tariff configuration before calling.
+      // SQL is the final authority on reservation exclusivity and the wallet.
+      if (path === '/internal/group-packages/contract' && request.method === 'POST') {
+        if (process.env.MP_LIVE_MODE !== 'false') fail(503, 'Pacotes em homologação exclusiva do Development');
+        const data = await body(request);
+        if (data?.mode === 'schema_probe') {
+          // Read-only initialization for Bubble API Connector. Deliberately
+          // not a contracted response, cannot publish or debit any trip.
+          return response({status:'schema_probe', repeated:false, trip_id:'schema_probe',
+            credits:0,seats:0,balance_before:0,balance_after:0,ledger_key:'schema_probe',error:''});
+        }
+        if (data?.mode !== 'contract') fail(400, 'Modo de contratação inválido');
+        try {
+          const result = await pool.query('SELECT bubble_integrity.contract_confirmed_group_package($1::jsonb) AS result', [JSON.stringify(data)]);
+          return response({...result.rows[0].result,error:''});
+        } catch (error) {
+          // No write is committed on conflict or validation failure.
+          if (['22023','22P02','22007','22008','23505','23503'].includes(error?.code)) {
+            return response({status:'rejected',repeated:false,trip_id:typeof data?.trip_id==='string'?data.trip_id:'',
+              credits:0,seats:0,balance_before:0,balance_after:0,ledger_key:'',
+              error:error.code==='23505'?'Pacote já contratado ou chave reutilizada.':'Dados do pacote, confirmações, capacidade ou saldo inválidos.'});
+          }
+          throw error;
+        }
+      }
       if (path === '/internal/wallets/entry' && request.method === 'POST') return response(await entry(await body(request)));
       if (path === '/internal/reviews' && request.method === 'POST') return response(await review(await body(request)));
       if (path === '/internal/orders' && request.method === 'POST') return response(await register(await body(request)));
