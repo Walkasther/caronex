@@ -220,11 +220,11 @@ async function register(data) {
   });
 }
 
-async function reconcile(id) {
+async function reconcile(id, previouslyFetchedOrder) {
   if (!/^[-_A-Za-z0-9]{1,80}$/.test(id)) fail(400, 'Order ID inválido');
   const found = await pool.query('SELECT 1 FROM bubble_integrity.orders WHERE mp_order_id=$1', [id]);
   if (!found.rows.length) fail(404, 'Order ainda não registrada');
-  const providerOrder = await getOrder(id);
+  const providerOrder = previouslyFetchedOrder ?? await getOrder(id);
   if(isIncident(providerOrder)) return reconcileIncident(id,providerOrder);
   return transaction(async (db) => {
     const { rows } = await db.query('SELECT * FROM bubble_integrity.orders WHERE mp_order_id=$1 FOR UPDATE', [id]);
