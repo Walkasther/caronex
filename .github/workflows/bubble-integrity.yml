@@ -55,7 +55,7 @@ jobs:
         working-directory: bubble_integrity
         run: |
           shopt -s extglob
-          node --test test/!(passenger-credit).test.mjs
+          node --test test/!(passenger-credit|private-projection-canary).test.mjs
       - name: Run reservation tests on a separate disposable database
         working-directory: bubble_integrity
         run: |
@@ -72,6 +72,22 @@ jobs:
           psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f migrations/009_passenger_contact_reservations.sql
           psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f migrations/011_passenger_connection_generations.sql
           node --test test/passenger-credit.test.mjs
+      - name: Run projection canary tests on a separate disposable database
+        working-directory: bubble_integrity
+        run: |
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c 'CREATE DATABASE caronex_projection_test'
+          export DATABASE_URL="${DATABASE_URL%/*}/caronex_projection_test"
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f schema.sql
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f migrations/003_financial_reconciliation.sql
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f migrations/004_watch_all_orders.sql
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f migrations/004_checkout_card_channel.sql
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f migrations/005_projection_delivery.sql
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f migrations/006_group_packages.sql
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f migrations/007_group_package_reservations.sql
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f migrations/008_expired_order_state.sql
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f migrations/009_passenger_contact_reservations.sql
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f migrations/011_passenger_connection_generations.sql
+          node --test test/private-projection-canary.test.mjs
       - name: Package development Neon function for connected deployment
         if: github.event_name == 'pull_request' && (github.head_ref == 'security/bubble-finance-integrity' || github.head_ref == 'feat/group-package-integrity' || github.head_ref == 'fix/qa-single-order-provider-read-20261208' || github.head_ref == 'fix/qa-private-projection-canary-20261209' || github.head_ref == 'fix/qa-closed-wallet-pix-20261209')
         run: |
