@@ -348,8 +348,8 @@ function deliveryEnabled() {
 }
 
 const hashTicket = ticket => createHash('sha256').update(ticket).digest('hex');
-const canaryOrderId = 'ORDTST01M9BN2YDRSD04XAAZ297VWWE2';
-const canaryRecargaId = '1796761286897x218816251849605120';
+const canaryOrderId = 'ORDTST01M9CCTKKV93ZXW3A4S1K7ZKVR';
+const canaryRecargaId = '1796786177997x359680249670926340';
 const canaryKey = `ledger:mp:order:${canaryOrderId}`;
 const canaryClaimEmpty = { valid: false, projection_key: '', claim_token: '', ticket: '' };
 const canaryEnabled = url => process.env.MP_LIVE_MODE === 'false'
