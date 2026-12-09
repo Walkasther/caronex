@@ -721,7 +721,12 @@ export default {
         if (!canaryEnabled(url)) fail(503, 'Reserva exclusiva do Development');
         const data = await body(request);
         if (data?.schema_only === true) {
-          if (Object.keys(data).length !== 1) fail(400, 'Prévia deve conter apenas schema_only');
+          const previewText = new Set(['actor_id','passenger_id','event_id','expires_at','reason']);
+          const previewNull = new Set(['source','connection','origin']);
+          if (Object.entries(data).some(([field,value]) => field !== 'schema_only'
+              && !(previewText.has(field) && value === 'schema-preview')
+              && !(previewNull.has(field) && value === null)))
+            fail(400, 'Prévia deve conter somente parâmetros sentinela');
           return response({reservation_id:'',state:'preview',event_state:'preview',
             balance:0,reserved_credits:0,available_credits:0,repeated:false,
             settlement_created:false,released:false,connection_cancelled:false});
