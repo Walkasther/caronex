@@ -19,6 +19,13 @@ export function makePassengerCreditService({ transaction, fail }) {
         || (connection && !isConnection(connection))
         || (origin && (!connection || action !== 'reserve' || !isSource(origin))))
       fail(400, 'Origem ou conexão inválida');
+    const generation = connection?.generation_id ?? null;
+    const hasPrevious = connection != null && Object.hasOwn(connection,'previous_generation_id');
+    const previousGeneration = connection?.previous_generation_id ?? null;
+    if ((generation!==null&&!bubbleId(generation)) ||
+        (hasPrevious && (action!=='reserve' || generation===null ||
+          (previousGeneration!==null && !bubbleId(previousGeneration)))))
+      fail(400,'Geração de solicitação inválida');
     if (action === 'capture') {
       if (!connection || data.actor_id !== connection.driver_id)
         fail(403, 'Somente o motorista vinculado pode confirmar');
@@ -39,7 +46,9 @@ export function makePassengerCreditService({ transaction, fail }) {
     return {
       actor: data.actor_id, passenger: data.passenger_id, event: data.event_id,
       source: source ? { kind:source.kind,id:source.id } : null,
-      connection: connection ? { driver:connection.driver_id,trip:connection.trip_id } : null,
+      connection: connection ? { driver:connection.driver_id,trip:connection.trip_id,
+        ...(generation!==null ? {generation} : {}),
+        ...(hasPrevious ? {hasPrevious:true,previousGeneration} : {}) } : null,
       origin: origin ? { kind:origin.kind,id:origin.id } : null,
       expires, reason:action === 'release' ? data.reason : null,
     };
@@ -101,6 +110,42 @@ export function makePassengerCreditService({ transaction, fail }) {
     await db.query('UPDATE bubble_integrity.wallets SET reserved_credits=reserved_credits-1 WHERE bubble_user_id=$1',[s.passenger]);
     return winner;
   }
+  function requireCurrent(edge,s) {
+    if (edge && edge.generation_id!==(s.connection.generation??null))
+      fail(409,'Geração da solicitação já substituída');
+  }
+
+  async function registerGeneration(db,s) {
+    if(!s.connection.generation)return;
+    const q=await db.query(`INSERT INTO bubble_integrity.passenger_credit_connection_generations
+      (generation_id,passenger_id,driver_id,trip_id) VALUES($1,$2,$3,$4)
+      ON CONFLICT DO NOTHING RETURNING generation_id`,
+      [s.connection.generation,s.passenger,s.connection.driver,s.connection.trip]);
+    if(!q.rows[0])fail(409,'Geração da solicitação já utilizada');
+  }
+
+  async function reopen(db,s,w,edge,known,origin) {
+    const {generation,hasPrevious,previousGeneration}=s.connection;
+    if(!generation || !hasPrevious || previousGeneration!==edge.generation_id ||
+        generation===edge.generation_id)
+      fail(409,'Nova solicitação exige geração distinta e a geração cancelada esperada');
+    if(known.state==='captured') fail(409,'Conexão já debitada não pode reabrir');
+    if(known.source_kind!=='connection' && (!origin || origin.id!==known.id))
+      fail(409,'Reabertura exige a mesma origem do alerta ou grupo');
+    if(known.source_kind==='connection' && known.state!=='released')
+      fail(409,'Reserva anterior ainda não foi liberada');
+    if(origin && (origin.state!=='held' || origin.expired))
+      fail(409,'Origem sem reserva vigente');
+    await registerGeneration(db,s);
+    const row=origin ?? await createHold(db,s,w,{kind:'connection',
+      id:[s.connection.driver,s.connection.trip,generation].join(':')});
+    await db.query(`UPDATE bubble_integrity.passenger_credit_connections
+      SET reservation_id=$4,generation_id=$5,cancelled_at=NULL
+      WHERE passenger_id=$1 AND driver_id=$2 AND trip_id=$3`,
+      [s.passenger,s.connection.driver,s.connection.trip,row.id,generation]);
+    return row;
+  }
+
   async function reserve(db,s,w) {
     if (s.source) {
       const old = await byRef(db,s.passenger,s.source);
@@ -111,7 +156,10 @@ export function makePassengerCreditService({ transaction, fail }) {
     const originRecord=s.origin ? await byRef(db,s.passenger,s.origin) : undefined;
     const origin=originRecord ? await canonical(db,s.passenger,originRecord) : undefined;
     if(s.origin&&!origin)fail(409,'Origem sem reserva canônica');
-    if(existing?.cancelled_at)fail(409,'Conexão já cancelada');
+    if(existing?.cancelled_at)return reopen(db,s,w,existing,known,origin);
+    requireCurrent(existing,s);
+    if(!existing && s.connection.hasPrevious && s.connection.previousGeneration!==null)
+      fail(409,'Geração anterior inexistente');
     if(origin?.state==='held'&&origin.expired)fail(409,'Origem sem reserva vigente');
     if(known&&!origin)return known;
     if(known&&origin) {
@@ -125,14 +173,17 @@ export function makePassengerCreditService({ transaction, fail }) {
     }
     if(origin?.state==='released'||(origin?.state==='held'&&origin.expired))
       fail(409,'Origem sem reserva vigente');
-    const row=origin ?? await createHold(db,s,w,{kind:'connection',id:`${s.connection.driver}:${s.connection.trip}`});
+    const id=[s.connection.driver,s.connection.trip,s.connection.generation].filter(x=>x!=null).join(':');
+    const row=origin ?? await createHold(db,s,w,{kind:'connection',id});
     await db.query(`INSERT INTO bubble_integrity.passenger_credit_connections
-      (passenger_id,driver_id,trip_id,reservation_id) VALUES($1,$2,$3,$4)`,
-      [s.passenger,s.connection.driver,s.connection.trip,row.id]);
+      (passenger_id,driver_id,trip_id,reservation_id,generation_id) VALUES($1,$2,$3,$4,$5)`,
+      [s.passenger,s.connection.driver,s.connection.trip,row.id,s.connection.generation??null]);
+    await registerGeneration(db,s);
     return row;
   }
   async function existingReservation(db,s) {
     const edge=await link(db,s);
+    requireCurrent(edge,s);
     const subject=s.source ? await byRef(db,s.passenger,s.source)
       : edge ? await byId(db,s.passenger,edge.reservation_id) : undefined;
     const row=await canonical(db,s.passenger,subject);
@@ -186,6 +237,7 @@ export function makePassengerCreditService({ transaction, fail }) {
         WHERE passenger_id=$1 AND event_id=$2`,[s.passenger,s.event])).rows[0];
       if(previous) {
         if(previous.request_digest!==hash)fail(409,'Evento já registrado com outros dados');
+        requireCurrent(await link(db,s),s);
         const row=await canonical(db,s.passenger,await byId(db,s.passenger,previous.reservation_id));
         return summary(row,w,true,{event_state:previous.result_state,settlement_created:false});
       }
