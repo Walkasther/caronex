@@ -43,6 +43,7 @@ CREATE TABLE bubble_integrity.passenger_credit_events (
   actor_id text NOT NULL,
   action text NOT NULL CHECK (action IN ('reserve','capture','release')),
   request_digest text NOT NULL,
+  context jsonb NOT NULL CHECK (jsonb_typeof(context)='object'),
   reservation_id uuid NOT NULL,
   result_state text NOT NULL CHECK (result_state IN ('held','captured','released')),
   created_at timestamptz NOT NULL DEFAULT now(),
