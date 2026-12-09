@@ -115,7 +115,7 @@ test('disposable Postgres integration restricts the first claim and ACK to one s
   assert.deepEqual(after,[{status:'acked',attempts:1,balance:10,grants:1},{status:'pending',attempts:0,balance:10,grants:1}]);
 });
 
-test('automatic Pix slot does not fall through after confirming the first eligible payment', {skip:!disposableDb}, async t => {
+test('automatic Pix slot recovers a lost ACK and protects both original and neighboring ledger', {skip:!disposableDb}, async t => {
   const patch = { BUBBLE_INTEGRATION_KEY:integrationKey, INTEGRITY_WRITES_ENABLED:'true',
     MP_LIVE_MODE:'false', BUBBLE_PROJECTION_DELIVERY_ENABLED:'false' };
   const prior=Object.fromEntries(Object.keys(patch).map(k=>[k,process.env[k]]));
@@ -123,21 +123,31 @@ test('automatic Pix slot does not fall through after confirming the first eligib
   const db=new pg.Pool({connectionString:dbUrl,max:1});
   t.after(async()=>{ for(const [k,v] of Object.entries(prior)) if(v===undefined)delete process.env[k]; else process.env[k]=v; await db.end(); });
   const owner='1795757918207x400880083793573570';
+  const otherOwner='fixture-auto-pix-another-wallet';
   const rows=[
     {order:'ORDTSTAUTOSLOTOLDER0000000001', recarga:'1796788379648x111111111111111111', channel:'pix'},
     {order:'ORDTSTAUTOSLOTFIRST0000000001', recarga:'1796788379650x111111111111111111', channel:'pix'},
     {order:'ORDTSTAUTOSLOTNEXT00000000001', recarga:'1796788379651x111111111111111111', channel:'pix'},
-    {order:'ORDTSTAUTOSLOTCARD00000000001', recarga:'1796788379649x111111111111111111', channel:'card'}
+    {order:'ORDTSTAUTOSLOTCARD00000000001', recarga:'1796788379649x111111111111111111', channel:'card'},
+    {order:'ORDTSTAUTOSLOTOTHER0000000001', recarga:'1796788379649x100000000000000000', channel:'pix', owner:otherOwner}
   ];
   await db.query('INSERT INTO bubble_integrity.wallets (bubble_user_id,balance) VALUES($1,40) ON CONFLICT DO NOTHING',[owner]);
+  await db.query('INSERT INTO bubble_integrity.wallets (bubble_user_id,balance) VALUES($1,10)',[otherOwner]);
+  const wallets=async()=> (await db.query('SELECT bubble_user_id,balance FROM bubble_integrity.wallets WHERE bubble_user_id=ANY($1::text[]) ORDER BY bubble_user_id',[[owner,otherOwner]])).rows;
   for(const [i,pair] of rows.entries()){
+    const wallet=pair.owner ?? owner;
     await db.query(`INSERT INTO bubble_integrity.orders
       (bubble_recarga_id,mp_order_id,external_reference,bubble_user_id,amount_brl,credits,state,checkout_channel)
-      VALUES($1,$2,$3,$4,50.00,10,'credited',$5)`,[pair.recarga,pair.order,'auto-pix-slot-fixture-'+i,owner,pair.channel]);
+      VALUES($1,$2,$3,$4,50.00,10,'credited',$5)`,[pair.recarga,pair.order,'auto-pix-slot-fixture-'+i,wallet,pair.channel]);
     await db.query(`INSERT INTO bubble_integrity.ledger(operation_key,bubble_user_id,delta,balance_after,kind)
-      VALUES($1,$2,10,$3,'mercado_pago')`,['mp:order:'+pair.order,owner,(i+1)*10]);
+      VALUES($1,$2,10,$3,'mercado_pago')`,['mp:order:'+pair.order,wallet,pair.owner?10:(i+1)*10]);
   }
-  const [older, first, next, card]=rows;
+  const [older, first, next, card, other]=rows;
+  const beforeWallets=await wallets();
+  const ledgerState=async()=> (await db.query(`SELECT operation_key,bubble_user_id,delta,balance_after
+    FROM bubble_integrity.ledger WHERE operation_key=ANY($1::text[]) ORDER BY operation_key`,
+    [rows.map(o=>'mp:order:'+o.order)])).rows;
+  const startLedger=await ledgerState();
   const req={recarga_id:'qa-next-pix'};
   assert.equal((await tap(claimPath,req,'')).status,401);
   const leases=await Promise.all((await Promise.all([tap(claimPath,req),tap(claimPath,req)])).map(r=>r.json()));
@@ -150,9 +160,74 @@ test('automatic Pix slot does not fall through after confirming the first eligib
   const proof=await (await tap(redeemPath,{ticket:leased.ticket})).json();
   assert.equal(proof.recarga_id,first.recarga);
   assert.equal(proof.user_id,owner);
-  assert.equal((await (await tap(ackPath,ack)).json()).status,'acked');
-  assert.equal((await (await tap(ackPath,ack)).json()).repeated,true);
   assert.equal((await (await tap(claimPath,req)).json()).valid,false);
-  const untouched=await db.query('SELECT status,attempts FROM bubble_integrity.projection_outbox WHERE source_id=ANY($1)',[[older,next,card].map(o=>'mp:order:'+o.order)]);
-  assert.deepEqual(untouched.rows,Array.from({length:3},()=>({status:'pending',attempts:0})));
+  // The consumer got the payload but its ACK never arrived. Age only this
+  // disposable fixture's lease instead of waiting three minutes in CI.
+  await db.query("UPDATE bubble_integrity.projection_outbox SET lease_until=now()-interval '1 second' WHERE projection_key=$1",[leased.projection_key]);
+  const retry=await(await tap(claimPath,req)).json();
+  assert.equal(retry.valid,true);
+  assert.equal(retry.projection_key,leased.projection_key);
+  assert.notEqual(retry.claim_token,leased.claim_token);
+  assert.notEqual(retry.ticket,leased.ticket);
+  assert.equal((await(await tap(redeemPath,{ticket:leased.ticket})).json()).valid,false);
+  assert.equal((await tap(ackPath,ack)).status,409);
+  const recovered=await(await tap(redeemPath,{ticket:retry.ticket})).json();
+  assert.deepEqual(recovered,proof);
+  const confirmation={...ack,claim_token:retry.claim_token};
+  assert.equal((await(await tap(ackPath,confirmation)).json()).status,'acked');
+  assert.equal((await(await tap(ackPath,confirmation)).json()).repeated,true);
+  const state=await db.query('SELECT status,attempts,bubble_thing_id FROM bubble_integrity.projection_outbox WHERE projection_key=$1',[retry.projection_key]);
+  assert.deepEqual(state.rows,[{status:'acked',attempts:2,bubble_thing_id:confirmation.bubble_thing_id}]);
+  assert.equal((await (await tap(claimPath,req)).json()).valid,false);
+  const untouched=await db.query('SELECT status,attempts FROM bubble_integrity.projection_outbox WHERE source_id=ANY($1)',[[older,next,card,other].map(o=>'mp:order:'+o.order)]);
+  assert.deepEqual(untouched.rows,Array.from({length:4},()=>({status:'pending',attempts:0})));
+  assert.deepEqual(await wallets(),beforeWallets);
+  assert.deepEqual(await ledgerState(),startLedger);
+});
+
+test('a transient provider failure leaves its wallet unchanged; concurrent successful replay credits only its owner once',
+ {skip:!disposableDb}, async t => {
+  const patch={BUBBLE_INTEGRATION_KEY:integrationKey,INTEGRITY_WRITES_ENABLED:'true',
+    MP_LIVE_MODE:'false',MP_ACCESS_TOKEN:'fixture-no-network-provider-token'};
+  const prior=Object.fromEntries(Object.keys(patch).map(k=>[k,process.env[k]]));
+  Object.assign(process.env,patch);
+  const db=new pg.Pool({connectionString:dbUrl,max:2});
+  t.after(async()=>{for(const[k,v] of Object.entries(prior))if(v===undefined)delete process.env[k];else process.env[k]=v;await db.end();});
+  const pix={id:'ORDTSTRECOVERPIXCI',user:'fixture-credit-owner-a',reference:'fixture-credit-pix-ref',
+    recarga:'fixture-credit-pix',amount:'50.00',credits:10,channel:'pix',start:2};
+  const card={id:'ORDTSTRECOVERCARDCI',user:'fixture-credit-owner-b',reference:'fixture-credit-card-ref',
+    recarga:'fixture-credit-card',amount:'75.00',credits:15,channel:'card',start:7};
+  const targets=[pix,card];
+  for(const p of targets){
+    await db.query('INSERT INTO bubble_integrity.wallets(bubble_user_id,balance) VALUES($1,$2)',[p.user,p.start]);
+    await db.query(`INSERT INTO bubble_integrity.orders
+      (bubble_recarga_id,mp_order_id,external_reference,bubble_user_id,amount_brl,credits,state,checkout_channel)
+      VALUES($1,$2,$3,$4,$5,$6,'pending',$7)`,[p.recarga,p.id,p.reference,p.user,p.amount,p.credits,p.channel]);
+  }
+  let cardUnavailable=true;
+  t.mock.method(globalThis,'fetch',async url=>{
+    const id=new URL(url).pathname.split('/').at(-1);
+    const p=targets.find(x=>x.id===id);
+    assert(p,'Only New Orders in the isolated fixture may call the simulated provider');
+    if(p===card&&cardUnavailable)return new Response(null,{status:503});
+    return Response.json({id,external_reference:p.reference,country_code:'BRA',currency:'BRL',
+      total_amount:p.amount,total_paid_amount:p.amount,status:'processed',status_detail:'accredited',
+      transactions:{payments:[{status:'processed',status_detail:'accredited',paid_amount:p.amount,
+        payment_method:{type:p.channel==='card'?'credit_card':'bank_transfer'}}]}});
+  });
+  const reconcile=o=>tap('/internal/orders/'+o.id+'/reconcile',{});
+  const balances=async()=> (await db.query(`SELECT balance FROM bubble_integrity.wallets WHERE bubble_user_id=ANY($1::text[])
+      ORDER BY bubble_user_id`,[targets.map(p=>p.user)])).rows.map(r=>r.balance);
+  assert.deepEqual(await balances(),[2,7]);
+  assert.equal((await reconcile(card)).status,502);
+  assert.deepEqual(await balances(),[2,7]);
+  assert.equal((await(await reconcile(pix)).json()).status,'credited');
+  assert.deepEqual(await balances(),[12,7]);
+  cardUnavailable=false;
+  const outcomes=await Promise.all((await Promise.all([reconcile(card),reconcile(card),reconcile(pix)])).map(r=>r.json()));
+  assert.deepEqual(outcomes.map(x=>x.status).sort(),['already_credited','already_credited','credited']);
+  assert.deepEqual(await balances(),[12,22]);
+  const l=await db.query(`SELECT operation_key,bubble_user_id,delta,balance_after FROM bubble_integrity.ledger
+    WHERE operation_key=ANY($1::text[]) ORDER BY bubble_user_id`,[targets.map(p=>'mp:order:'+p.id)]);
+  assert.deepEqual(l.rows,targets.map(p=>({operation_key:'mp:order:'+p.id,bubble_user_id:p.user,delta:p.credits,balance_after:p.start+p.credits})));
 });
