@@ -3,6 +3,7 @@ import pg from 'pg';
 import { attachDatabasePool } from '@neon/functions';
 import { parseTriggerDelivery } from '@neon/functions/triggers';
 import { deliverProjection } from './projection-delivery.mjs';
+import { canaryTargets } from './projection-canary-targets.mjs';
 
 const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL, max: 5 });
 if (process.env.DATABASE_URL) attachDatabasePool(pool);
@@ -348,9 +349,9 @@ function deliveryEnabled() {
 }
 
 const hashTicket = ticket => createHash('sha256').update(ticket).digest('hex');
-const canaryOrderId = 'ORDTST01M9BN2YDRSD04XAAZ297VWWE2';
-const canaryRecargaId = '1796761286897x218816251849605120';
-const canaryKey = `ledger:mp:order:${canaryOrderId}`;
+const canaryByRecarga = new Map(canaryTargets.map(target => [target.recargaId,
+  { ...target, key: `ledger:mp:order:${target.orderId}` }]));
+const canaryKeys = [...canaryByRecarga.values()].map(target => target.key);
 const canaryClaimEmpty = { valid: false, projection_key: '', claim_token: '', ticket: '' };
 const canaryEnabled = url => process.env.MP_LIVE_MODE === 'false'
   && url.origin === 'https://br-floral-shadow-bd22pz8o-caronexintegrity.compute.c-8.us-east-2.aws.neon.tech';
@@ -358,7 +359,8 @@ const canaryEnabled = url => process.env.MP_LIVE_MODE === 'false'
 async function claimCanary(data, url) {
   if (!canaryEnabled(url)) fail(503, 'Canário exclusivo do Development');
   if (data?.schema_only === true) return canaryClaimEmpty;
-  if (data?.recarga_id !== canaryRecargaId) fail(400, 'Recarga não autorizada para o canário');
+  const target = canaryByRecarga.get(data?.recarga_id);
+  if (!target) fail(400, 'Recarga não autorizada para o canário');
   const ticket = randomUUID();
   const token = randomUUID();
   const { rows } = await pool.query(`
@@ -368,6 +370,7 @@ async function claimCanary(data, url) {
       JOIN bubble_integrity.orders o ON o.mp_order_id=$1
       JOIN bubble_integrity.ledger l ON l.operation_key=p.source_id
       WHERE p.projection_key=$2 AND o.bubble_recarga_id=$3 AND o.state='credited'
+        AND o.bubble_user_id=$6 AND o.checkout_channel=$7 AND o.credits=$8 AND o.amount_brl=$9::numeric
         AND p.source_id='mp:order:'||o.mp_order_id AND p.entity_kind='ledger'
         AND l.kind='mercado_pago' AND l.bubble_user_id=o.bubble_user_id AND l.delta=o.credits
         AND p.payload->>'operation_key'=l.operation_key
@@ -387,7 +390,8 @@ async function claimCanary(data, url) {
         delivery_ticket_hash=$5,delivery_redeemed_at=NULL,attempts=attempts+1,updated_at=now()
     FROM candidate c WHERE p.projection_key=c.projection_key
     RETURNING p.projection_key,p.claim_token
-  `, [canaryOrderId,canaryKey,canaryRecargaId,token,hashTicket(ticket)]);
+  `, [target.orderId,target.key,target.recargaId,token,hashTicket(ticket),
+    target.userId,target.channel,target.credits,target.amountBrl]);
   return rows.length ? { valid: true, projection_key: rows[0].projection_key, claim_token: rows[0].claim_token, ticket }
     : canaryClaimEmpty;
 }
@@ -395,7 +399,7 @@ async function claimCanary(data, url) {
 async function ackCanary(data, url) {
   if (!canaryEnabled(url)) fail(503, 'Canário exclusivo do Development');
   if (data?.schema_only === true) return { status: 'preview', repeated: false };
-  if (data?.projection_key !== canaryKey || !/^\d{10,20}x\d{10,24}$/.test(data?.bubble_thing_id ?? ''))
+  if (!canaryKeys.includes(data?.projection_key) || !/^\d{10,20}x\d{10,24}$/.test(data?.bubble_thing_id ?? ''))
     fail(400, 'Confirmação inválida para o canário');
   return finishProjection(data, true, { requireRedeemed: true });
 }
@@ -450,9 +454,9 @@ async function redeemDelivery(data, url) {
     UPDATE bubble_integrity.projection_outbox p
     SET delivery_redeemed_at=now(), updated_at=now()
     WHERE delivery_ticket_hash=$1 AND status='leased' AND lease_until>now()
-      AND delivery_redeemed_at IS NULL AND ($2::boolean OR projection_key=$3)
+      AND delivery_redeemed_at IS NULL AND ($2::boolean OR projection_key=ANY($3::text[]))
     RETURNING projection_key, entity_kind, payload
-  `, [hashTicket(data.ticket),general,canaryKey]);
+  `, [hashTicket(data.ticket),general,canaryKeys]);
   if (!rows.length) return emptyDelivery;
   const item = rows[0];
   const p = item.payload;
