@@ -194,8 +194,9 @@ export function makePassengerCreditService({ transaction, fail }) {
       const {row,...extra}=outcome;
       if(!row)fail(409,'Conexão sem reserva canônica');
       await db.query(`INSERT INTO bubble_integrity.passenger_credit_events
-        (passenger_id,event_id,actor_id,action,request_digest,reservation_id,result_state)
-        VALUES($1,$2,$3,$4,$5,$6,$7)`,[s.passenger,s.event,s.actor,action,hash,row.id,row.state]);
+        (passenger_id,event_id,actor_id,action,request_digest,context,reservation_id,result_state)
+        VALUES($1,$2,$3,$4,$5,$6,$7,$8)`,[s.passenger,s.event,s.actor,action,hash,
+        JSON.stringify({source:s.source,connection:s.connection,origin:s.origin,reason:s.reason}),row.id,row.state]);
       return summary(row,await wallet(db,s.passenger),false,{event_state:row.state,...extra});
     });
   };
