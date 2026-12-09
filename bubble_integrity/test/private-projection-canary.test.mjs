@@ -70,7 +70,7 @@ const dbUrl = process.env.DATABASE_URL;
 let disposableDb = false;
 try {
   const parsed = new URL(dbUrl ?? '');
-  disposableDb = ['localhost','127.0.0.1'].includes(parsed.hostname) && parsed.pathname==='/caronex_test';
+  disposableDb = ['localhost','127.0.0.1'].includes(parsed.hostname) && parsed.pathname==='/caronex_projection_test';
 } catch { /* Never connect this fixed-ID fixture outside the disposable CI service. */ }
 
 test('disposable Postgres integration restricts the first claim and ACK to one sandbox projection', {skip:!disposableDb}, async t => {
