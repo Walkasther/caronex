@@ -65,3 +65,52 @@ test('private canary leases and redeems exactly the fixed paid record, and only 
   assert.equal((await (await tap(ackPath,ack)).json()).status,'acked');
   assert.equal((await (await tap(ackPath,ack)).json()).repeated,true);
 });
+
+const dbUrl = process.env.DATABASE_URL;
+let disposableDb = false;
+try {
+  const parsed = new URL(dbUrl ?? '');
+  disposableDb = ['localhost','127.0.0.1'].includes(parsed.hostname) && parsed.pathname==='/caronex_test';
+} catch { /* Never connect this fixed-ID fixture outside the disposable CI service. */ }
+
+test('disposable Postgres integration restricts the first claim and ACK to one sandbox projection', {skip:!disposableDb}, async t => {
+  const vars={ BUBBLE_INTEGRATION_KEY:integrationKey, INTEGRITY_WRITES_ENABLED:'true',
+    MP_LIVE_MODE:'false', BUBBLE_PROJECTION_DELIVERY_ENABLED:'false' };
+  const prior=Object.fromEntries(Object.keys(vars).map(k=>[k,process.env[k]]));
+  Object.assign(process.env,vars);
+  const db=new pg.Pool({connectionString:dbUrl,max:1});
+  t.after(async()=>{for(const[k,v]of Object.entries(prior)) if(v===undefined)delete process.env[k];else process.env[k]=v;await db.end();});
+  const fixed={order:'ORDTST01M9BN2YDRSD04XAAZ297VWWE2',recarga:'1796761286897x218816251849605120'};
+  const other={order:'ORDTSTPRIVATECANARYCONTROL',recarga:'fixture-private-canary-control'};
+  for(const [i,pair] of [fixed,other].entries()){
+    const user='fixture-private-canary-'+i;
+    await db.query('INSERT INTO bubble_integrity.wallets (bubble_user_id,balance) VALUES($1,10)',[user]);
+    await db.query(`INSERT INTO bubble_integrity.orders
+      (bubble_recarga_id,mp_order_id,external_reference,bubble_user_id,amount_brl,credits,state,checkout_channel)
+      VALUES($1,$2,$3,$4,50.00,10,'credited','pix')`,[pair.recarga,pair.order,'fixture-private-canary-ref-'+i,user]);
+    await db.query(`INSERT INTO bubble_integrity.ledger(operation_key,bubble_user_id,delta,balance_after,kind)
+      VALUES($1,$2,10,10,'mercado_pago')`,['mp:order:'+pair.order,user]);
+  }
+  const get=async()=> (await db.query(`SELECT p.status,p.attempts,w.balance,
+    count(l.operation_key)::int AS grants FROM bubble_integrity.orders o
+    JOIN bubble_integrity.wallets w USING(bubble_user_id)
+    JOIN bubble_integrity.ledger l ON l.operation_key='mp:order:'||o.mp_order_id
+    JOIN bubble_integrity.projection_outbox p ON p.source_id=l.operation_key
+    WHERE o.mp_order_id=ANY($1) GROUP BY o.mp_order_id,p.status,p.attempts,w.balance
+    ORDER BY o.mp_order_id`,[[fixed.order,other.order]])).rows;
+  const baseline=await get();
+  assert.deepEqual(baseline,[{status:'pending',attempts:0,balance:10,grants:1},{status:'pending',attempts:0,balance:10,grants:1}]);
+  const claims=await Promise.all([tap(claimPath,{recarga_id:fixed.recarga}),tap(claimPath,{recarga_id:fixed.recarga})]);
+  const items=await Promise.all(claims.map(r=>r.json()));
+  assert.equal(items.filter(i=>i.valid).length,1);
+  const item=items.find(i=>i.valid);
+  const ack={projection_key:item.projection_key,claim_token:item.claim_token,bubble_thing_id:'1796200000000x123456789012345678'};
+  assert.equal((await tap(ackPath,ack)).status,409);
+  const proof=await (await tap(redeemPath,{ticket:item.ticket})).json();
+  assert.equal(proof.payment_order_id,fixed.order);
+  assert.equal(proof.recarga_id,fixed.recarga);
+  assert.equal((await (await tap(ackPath,ack)).json()).status,'acked');
+  assert.equal((await (await tap(ackPath,ack)).json()).repeated,true);
+  const after=await get();
+  assert.deepEqual(after,[{status:'acked',attempts:1,balance:10,grants:1},{status:'pending',attempts:0,balance:10,grants:1}]);
+});
