@@ -15,7 +15,7 @@ test('payment sweep reuses a verified sandbox order when a second provider reque
     for (const [k, v] of Object.entries(prev)) if (v === undefined) delete process.env[k]; else process.env[k] = v;
   });
   const order = {
-    mp_order_id: 'ORDTSTFIXTURE-expired', external_reference: 'fixture-reference',
+    mp_order_id: 'ORDTSTFIXTURE-waiting', external_reference: 'fixture-reference',
     amount_brl: '50.00', state: 'pending',
   };
   let lookups = 0;
@@ -26,7 +26,7 @@ test('payment sweep reuses a verified sandbox order when a second provider reque
     return Response.json({
       id: order.mp_order_id, external_reference: order.external_reference,
       country_code: 'BRA', total_amount: '50.00',
-      status: 'canceled', status_detail: 'expired',
+      status: 'action_required', status_detail: 'waiting_transfer',
     });
   });
   t.mock.method(pg.Pool.prototype, 'query', async (sql, params) => {
@@ -53,7 +53,7 @@ test('payment sweep reuses a verified sandbox order when a second provider reque
     processed: 1, results: [{ order_id: order.mp_order_id, status: 'not_accredited' }],
   });
   assert.equal(lookups, 1);
-  assert.equal(recordedState, 'canceled:expired');
+  assert.equal(recordedState, 'action_required:waiting_transfer');
   assert.equal(transactionSql.length, 3);
   assert(transactionSql[1].includes('FOR UPDATE'));
   assert.equal(transactionSql[2], 'COMMIT');
