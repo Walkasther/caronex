@@ -50,7 +50,9 @@ jobs:
       - run: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f bubble_integrity/migrations/007_group_package_reservations.sql
       - run: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f bubble_integrity/migrations/008_expired_order_state.sql
       - run: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f bubble_integrity/migrations/009_passenger_contact_reservations.sql
+      - run: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f bubble_integrity/migrations/010_signup_welcome_bonus.sql
       - run: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f bubble_integrity/migrations/011_passenger_connection_generations.sql
+      - run: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f bubble_integrity/migrations/012_economy_v2_order_snapshot.sql
       - name: Run baseline tests on their own disposable database
         working-directory: bubble_integrity
         run: |
