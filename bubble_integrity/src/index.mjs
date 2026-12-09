@@ -352,13 +352,13 @@ const canaryOrderId = 'ORDTST01M9BN2YDRSD04XAAZ297VWWE2';
 const canaryRecargaId = '1796761286897x218816251849605120';
 const canaryKey = `ledger:mp:order:${canaryOrderId}`;
 const canaryClaimEmpty = { valid: false, projection_key: '', claim_token: '', ticket: '' };
-const canaryEnabled = () =>
-  process.env.MP_LIVE_MODE === 'false' &&
-  process.env.BUBBLE_PROJECTION_CANARY_ENABLED === 'true';
+const canaryEnabled = url => process.env.MP_LIVE_MODE === 'false'
+  && url.origin === 'https://br-floral-shadow-bd22pz8o-caronexintegrity.compute.c-8.us-east-2.aws.neon.tech';
 
-async function claimCanary(data) {
+async function claimCanary(data, url) {
+  if (!canaryEnabled(url)) fail(503, 'Canário exclusivo do Development');
   if (data?.schema_only === true) return canaryClaimEmpty;
-  if (!canaryEnabled()) fail(503, 'Canário Development desativado');
+  if (data?.recarga_id !== canaryRecargaId) fail(400, 'Recarga não autorizada para o canário');
   const ticket = randomUUID();
   const token = randomUUID();
   const { rows } = await pool.query(`
@@ -392,9 +392,9 @@ async function claimCanary(data) {
     : canaryClaimEmpty;
 }
 
-async function ackCanary(data) {
+async function ackCanary(data, url) {
+  if (!canaryEnabled(url)) fail(503, 'Canário exclusivo do Development');
   if (data?.schema_only === true) return { status: 'preview', repeated: false };
-  if (!canaryEnabled()) fail(503, 'Canário Development desativado');
   if (data?.projection_key !== canaryKey || !/^\d{10,20}x\d{10,24}$/.test(data?.bubble_thing_id ?? ''))
     fail(400, 'Confirmação inválida para o canário');
   return finishProjection(data, true, { requireRedeemed: true });
@@ -439,13 +439,13 @@ async function claimDelivery() {
   });
 }
 
-async function redeemDelivery(data) {
+async function redeemDelivery(data, url) {
   if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(data?.ticket ?? '')) {
     return emptyDelivery;
   }
   const general = process.env.MP_LIVE_MODE === 'false' &&
     process.env.BUBBLE_PROJECTION_DELIVERY_ENABLED === 'true';
-  if (!general && !canaryEnabled()) fail(503, 'Projeção automática Development desativada');
+  if (!general && !canaryEnabled(url)) fail(503, 'Projeção automática Development desativada');
   const { rows } = await pool.query(`
     UPDATE bubble_integrity.projection_outbox p
     SET delivery_redeemed_at=now(), updated_at=now()
@@ -691,9 +691,9 @@ export default {
       if (path === '/internal/projections/claim' && request.method === 'POST') return response(await claimProjections(await body(request)));
       if (path === '/internal/projections/ack' && request.method === 'POST') return response(await finishProjection(await body(request),true));
       if (path === '/internal/projections/nack' && request.method === 'POST') return response(await finishProjection(await body(request),false));
-      if (path === '/internal/projections/canary/claim' && request.method === 'POST') return response(await claimCanary(await body(request)));
-      if (path === '/internal/projections/canary/ack' && request.method === 'POST') return response(await ackCanary(await body(request)));
-      if (path === '/internal/projections/redeem' && request.method === 'POST') return response(await redeemDelivery(await body(request)));
+      if (path === '/internal/projections/canary/claim' && request.method === 'POST') return response(await claimCanary(await body(request), url));
+      if (path === '/internal/projections/canary/ack' && request.method === 'POST') return response(await ackCanary(await body(request), url));
+      if (path === '/internal/projections/redeem' && request.method === 'POST') return response(await redeemDelivery(await body(request), url));
       if (path === '/internal/payments/sweep' && request.method === 'POST') return response(await paymentSweep(await body(request)));
       if (path === '/internal/wallets/seed' && request.method === 'POST') return response(await seed(await body(request)));
       // The authenticated Bubble backend derives every field from server-side
