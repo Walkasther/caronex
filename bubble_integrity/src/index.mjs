@@ -348,17 +348,39 @@ function deliveryEnabled() {
 }
 
 const hashTicket = ticket => createHash('sha256').update(ticket).digest('hex');
-const canaryOrderId = 'ORDTST01M9BN2YDRSD04XAAZ297VWWE2';
-const canaryRecargaId = '1796761286897x218816251849605120';
+const canaryOrderId = 'ORDTST01M9CCTKKV93ZXW3A4S1K7ZKVR';
+const canaryRecargaId = '1796786177997x359680249670926340';
 const canaryKey = `ledger:mp:order:${canaryOrderId}`;
 const canaryClaimEmpty = { valid: false, projection_key: '', claim_token: '', ticket: '' };
 const canaryEnabled = url => process.env.MP_LIVE_MODE === 'false'
   && url.origin === 'https://br-floral-shadow-bd22pz8o-caronexintegrity.compute.c-8.us-east-2.aws.neon.tech';
 
+// Single deterministic slot for one Development Pix; an ACKed first order
+// remains selected, so subsequent or neighboring orders cannot fall through.
+const automaticPixSlot = `
+  SELECT o.mp_order_id AS order_id, o.bubble_recarga_id AS recarga_id,
+         'ledger:mp:order:'||o.mp_order_id AS projection_key
+  FROM bubble_integrity.orders o
+  WHERE o.bubble_user_id='1795757918207x400880083793573570'
+    AND o.checkout_channel='pix' AND o.credits=10 AND o.amount_brl=50.00
+    AND o.mp_order_id ~ '^ORDTST[A-Z0-9]{20,32}$'
+    AND o.bubble_recarga_id ~ '^[0-9]{13}x[0-9]{10,24}$'
+    AND split_part(o.bubble_recarga_id,'x',1) >= '1796788379649'
+    AND split_part(o.bubble_recarga_id,'x',1) < '1796791979649'
+  ORDER BY o.bubble_recarga_id
+  LIMIT 1
+`;
+async function readAutomaticPixSlot() {
+  return (await pool.query(automaticPixSlot)).rows[0];
+}
+
 async function claimCanary(data, url) {
   if (!canaryEnabled(url)) fail(503, 'Canário exclusivo do Development');
   if (data?.schema_only === true) return canaryClaimEmpty;
-  if (data?.recarga_id !== canaryRecargaId) fail(400, 'Recarga não autorizada para o canário');
+  if (![canaryRecargaId,'qa-next-pix'].includes(data?.recarga_id)) fail(400, 'Recarga não autorizada para o canário');
+  const selected = data.recarga_id === 'qa-next-pix' ? await readAutomaticPixSlot()
+    : { order_id:canaryOrderId, recarga_id:canaryRecargaId, projection_key:canaryKey };
+  if (!selected) return canaryClaimEmpty;
   const ticket = randomUUID();
   const token = randomUUID();
   const { rows } = await pool.query(`
@@ -387,7 +409,7 @@ async function claimCanary(data, url) {
         delivery_ticket_hash=$5,delivery_redeemed_at=NULL,attempts=attempts+1,updated_at=now()
     FROM candidate c WHERE p.projection_key=c.projection_key
     RETURNING p.projection_key,p.claim_token
-  `, [canaryOrderId,canaryKey,canaryRecargaId,token,hashTicket(ticket)]);
+  `, [selected.order_id,selected.projection_key,selected.recarga_id,token,hashTicket(ticket)]);
   return rows.length ? { valid: true, projection_key: rows[0].projection_key, claim_token: rows[0].claim_token, ticket }
     : canaryClaimEmpty;
 }
@@ -395,8 +417,11 @@ async function claimCanary(data, url) {
 async function ackCanary(data, url) {
   if (!canaryEnabled(url)) fail(503, 'Canário exclusivo do Development');
   if (data?.schema_only === true) return { status: 'preview', repeated: false };
-  if (data?.projection_key !== canaryKey || !/^\d{10,20}x\d{10,24}$/.test(data?.bubble_thing_id ?? ''))
+  if (!/^\d{10,20}x\d{10,24}$/.test(data?.bubble_thing_id ?? '') ||
+      !/^ledger:mp:order:ORDTST[A-Z0-9]{20,32}$/.test(data?.projection_key ?? ''))
     fail(400, 'Confirmação inválida para o canário');
+  if (data.projection_key !== canaryKey && data.projection_key !== (await readAutomaticPixSlot())?.projection_key)
+    fail(400, 'Confirmação fora do canário');
   return finishProjection(data, true, { requireRedeemed: true });
 }
 
@@ -450,7 +475,8 @@ async function redeemDelivery(data, url) {
     UPDATE bubble_integrity.projection_outbox p
     SET delivery_redeemed_at=now(), updated_at=now()
     WHERE delivery_ticket_hash=$1 AND status='leased' AND lease_until>now()
-      AND delivery_redeemed_at IS NULL AND ($2::boolean OR projection_key=$3)
+      AND delivery_redeemed_at IS NULL AND ($2::boolean OR projection_key=$3
+        OR projection_key=(SELECT s.projection_key FROM (${automaticPixSlot}) s))
     RETURNING projection_key, entity_kind, payload
   `, [hashTicket(data.ticket),general,canaryKey]);
   if (!rows.length) return emptyDelivery;

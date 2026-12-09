@@ -52,7 +52,7 @@ jobs:
       - run: npm test
         working-directory: bubble_integrity
       - name: Package development Neon function for connected deployment
-        if: github.event_name == 'pull_request' && (github.head_ref == 'security/bubble-finance-integrity' || github.head_ref == 'feat/group-package-integrity' || github.head_ref == 'fix/qa-single-order-provider-read-20261208' || github.head_ref == 'fix/qa-private-projection-canary-20261209')
+        if: github.event_name == 'pull_request' && (github.head_ref == 'security/bubble-finance-integrity' || github.head_ref == 'feat/group-package-integrity' || github.head_ref == 'fix/qa-single-order-provider-read-20261208' || github.head_ref == 'fix/qa-private-projection-canary-20261209' || github.head_ref == 'fix/qa-closed-wallet-pix-20261209')
         run: |
           cd bubble_integrity/dist
           zip -q /tmp/caronex-dev-function.zip index.mjs handler.cjs

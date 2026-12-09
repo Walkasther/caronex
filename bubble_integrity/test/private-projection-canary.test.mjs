@@ -23,15 +23,15 @@ test('private canary leases and redeems exactly the fixed paid record, and only 
     if (sql.includes('WITH candidate AS')) {
       assert.match(sql,/FOR UPDATE OF p SKIP LOCKED/);
       const [order, key, recharge, token, hash] = args;
-      assert.match(order,/^ORDTST[A-Z0-9]*297VWWE2$/);
+      assert.match(order,/^ORDTST[A-Z0-9]*1K7ZKVR$/);
       assert.equal(key,'ledger:mp:order:'+order);
-      assert.equal(recharge,'1796761286897x218816251849605120');
+      assert.equal(recharge,'1796786177997x359680249670926340');
       if (stored) return {rows:[]};
       stored={status:'leased',claim_token:token,lease_until:new Date(Date.now()+10000),
         projection_key:key,hash,delivery_redeemed_at:null};
       return {rows:[{projection_key:key,claim_token:token}]};
     }
-    assert.match(sql,/delivery_redeemed_at IS NULL AND \(\$2::boolean OR projection_key=\$3\)/);
+    assert.match(sql,/delivery_redeemed_at IS NULL AND \(\$2::boolean OR projection_key=\$3/);
     assert.equal(args[1],false);
     assert.equal(args[2],stored.projection_key);
     if (args[0]!==stored.hash || stored.delivery_redeemed_at) return {rows:[]};
@@ -52,7 +52,7 @@ test('private canary leases and redeems exactly the fixed paid record, and only 
   assert.deepEqual(await dry.json(),{valid:false,projection_key:'',claim_token:'',ticket:''});
   assert.equal((await tap(claimPath,{})).status,400);
   assert.equal(callCount,0);
-  const intent={recarga_id:'1796761286897x218816251849605120'};
+  const intent={recarga_id:'1796786177997x359680249670926340'};
   const {valid,projection_key,claim_token,ticket}=await (await tap(claimPath,intent)).json();
   assert.equal(valid,true);
   assert.equal((await (await tap(claimPath,intent)).json()).valid,false);
@@ -80,7 +80,7 @@ test('disposable Postgres integration restricts the first claim and ACK to one s
   Object.assign(process.env,vars);
   const db=new pg.Pool({connectionString:dbUrl,max:1});
   t.after(async()=>{for(const[k,v]of Object.entries(prior)) if(v===undefined)delete process.env[k];else process.env[k]=v;await db.end();});
-  const fixed={order:'ORDTST01M9BN2YDRSD04XAAZ297VWWE2',recarga:'1796761286897x218816251849605120'};
+  const fixed={order:'ORDTST01M9CCTKKV93ZXW3A4S1K7ZKVR',recarga:'1796786177997x359680249670926340'};
   const other={order:'ORDTSTPRIVATECANARYCONTROL',recarga:'fixture-private-canary-control'};
   for(const [i,pair] of [fixed,other].entries()){
     const user='fixture-private-canary-'+i;
@@ -113,4 +113,46 @@ test('disposable Postgres integration restricts the first claim and ACK to one s
   assert.equal((await (await tap(ackPath,ack)).json()).repeated,true);
   const after=await get();
   assert.deepEqual(after,[{status:'acked',attempts:1,balance:10,grants:1},{status:'pending',attempts:0,balance:10,grants:1}]);
+});
+
+test('automatic Pix slot does not fall through after confirming the first eligible payment', {skip:!disposableDb}, async t => {
+  const patch = { BUBBLE_INTEGRATION_KEY:integrationKey, INTEGRITY_WRITES_ENABLED:'true',
+    MP_LIVE_MODE:'false', BUBBLE_PROJECTION_DELIVERY_ENABLED:'false' };
+  const prior=Object.fromEntries(Object.keys(patch).map(k=>[k,process.env[k]]));
+  Object.assign(process.env,patch);
+  const db=new pg.Pool({connectionString:dbUrl,max:1});
+  t.after(async()=>{ for(const [k,v] of Object.entries(prior)) if(v===undefined)delete process.env[k]; else process.env[k]=v; await db.end(); });
+  const owner='1795757918207x400880083793573570';
+  const rows=[
+    {order:'ORDTSTAUTOSLOTOLDER0000000001', recarga:'1796788379648x111111111111111111', channel:'pix'},
+    {order:'ORDTSTAUTOSLOTFIRST0000000001', recarga:'1796788379650x111111111111111111', channel:'pix'},
+    {order:'ORDTSTAUTOSLOTNEXT00000000001', recarga:'1796788379651x111111111111111111', channel:'pix'},
+    {order:'ORDTSTAUTOSLOTCARD00000000001', recarga:'1796788379649x111111111111111111', channel:'card'}
+  ];
+  await db.query('INSERT INTO bubble_integrity.wallets (bubble_user_id,balance) VALUES($1,40) ON CONFLICT DO NOTHING',[owner]);
+  for(const [i,pair] of rows.entries()){
+    await db.query(`INSERT INTO bubble_integrity.orders
+      (bubble_recarga_id,mp_order_id,external_reference,bubble_user_id,amount_brl,credits,state,checkout_channel)
+      VALUES($1,$2,$3,$4,50.00,10,'credited',$5)`,[pair.recarga,pair.order,'auto-pix-slot-fixture-'+i,owner,pair.channel]);
+    await db.query(`INSERT INTO bubble_integrity.ledger(operation_key,bubble_user_id,delta,balance_after,kind)
+      VALUES($1,$2,10,$3,'mercado_pago')`,['mp:order:'+pair.order,owner,(i+1)*10]);
+  }
+  const [older, first, next, card]=rows;
+  const req={recarga_id:'qa-next-pix'};
+  assert.equal((await tap(claimPath,req,'')).status,401);
+  const leases=await Promise.all((await Promise.all([tap(claimPath,req),tap(claimPath,req)])).map(r=>r.json()));
+  assert.equal(leases.filter(i=>i.valid).length,1);
+  const leased=leases.find(i=>i.valid);
+  assert.equal(leased.projection_key,'ledger:mp:order:'+first.order);
+  const ack={projection_key:leased.projection_key,claim_token:leased.claim_token,bubble_thing_id:'1796200000000x223456789012345678'};
+  assert.equal((await tap(ackPath,{...ack,projection_key:'ledger:mp:order:'+next.order})).status,400);
+  assert.equal((await tap(ackPath,ack)).status,409);
+  const proof=await (await tap(redeemPath,{ticket:leased.ticket})).json();
+  assert.equal(proof.recarga_id,first.recarga);
+  assert.equal(proof.user_id,owner);
+  assert.equal((await (await tap(ackPath,ack)).json()).status,'acked');
+  assert.equal((await (await tap(ackPath,ack)).json()).repeated,true);
+  assert.equal((await (await tap(claimPath,req)).json()).valid,false);
+  const untouched=await db.query('SELECT status,attempts FROM bubble_integrity.projection_outbox WHERE source_id=ANY($1)',[[older,next,card].map(o=>'mp:order:'+o.order)]);
+  assert.deepEqual(untouched.rows,Array.from({length:3},()=>({status:'pending',attempts:0})));
 });
