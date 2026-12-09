@@ -7,7 +7,7 @@ const base='https://br-floral-shadow-bd22pz8o-caronexintegrity.compute.c-8.us-ea
 const key='private-fixture-passenger-credit-key';
 const simulated=process.env.DATABASE_URL;
 let disposable=false;
-try{const address=new URL(simulated??'');disposable=['localhost','127.0.0.1'].includes(address.hostname)&&address.pathname==='/caronex_test';}catch{}
+try{const address=new URL(simulated??'');disposable=['localhost','127.0.0.1'].includes(address.hostname)&&address.pathname==='/caronex_passenger_test';}catch{}
 const id=n=>`1796900000000x${String(n).padStart(18,'0')}`;
 const post=(path,data,auth=key)=>handler.fetch(new Request(base+'/internal/'+path,{method:'POST',
   headers:{'x-integration-key':auth,'content-type':'application/json'},body:JSON.stringify(data)}));
