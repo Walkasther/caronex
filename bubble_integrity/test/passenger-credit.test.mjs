@@ -139,3 +139,58 @@ test('late origin binding merges duplicate provisional holds without a second se
   assert.equal(repeated.settlement_created,false);
   assert.deepEqual(await totals(db,p),{balance:2,reserved_credits:0,charges:1});
 });
+
+test('new versioned request after cancel rejects stale events and cannot reopen after capture',
+ {skip:!disposable},async t=>{
+  const db=setup(t),p=id(60),driver=id(61),trip=id(62);await seed(db,p,3);
+  const a=id(63),b=id(64), c=id(65),differentDriver=id(66);
+  const initial={...link(driver,trip),generation_id:a};
+  const first=req(p,'versioned-initial-reserve',{connection:initial,expires_at:future()});
+  const holdA=await res(await call('reserve',first));
+  assert.deepEqual([holdA.balance,holdA.reserved_credits],[3,1]);
+  const badReuse={...link(differentDriver,trip),generation_id:a};
+  await res(await call('reserve',req(p,'same-id-different-connection',{connection:badReuse,expires_at:future()})),409);
+  assert.deepEqual(await totals(db,p),{balance:3,reserved_credits:1,charges:0});
+  const cancelled=req(p,'versioned-cancel-a',{connection:initial,reason:'cancelled'});
+  assert.equal((await res(await call('release',cancelled))).state,'released');
+  const wrong={...link(driver,trip),generation_id:b,previous_generation_id:c};
+  await res(await call('reserve',req(p,'wrong-predecessor',{connection:wrong,expires_at:future()})),409);
+  const connection={...link(driver,trip),generation_id:b};
+  const startB=req(p,'reapply-valid-b',{connection:{...connection,previous_generation_id:a},expires_at:future()});
+  const replies=await Promise.all((await Promise.all([call('reserve',startB),call('reserve',startB)])).map(r=>res(r)));
+  assert.equal(replies.filter(j=>j.repeated).length,1);
+  assert.equal(replies[0].reservation_id,replies[1].reservation_id);
+  assert.notEqual(replies[0].reservation_id,holdA.reservation_id);
+  await res(await call('release',cancelled),409);
+  await res(await call('reserve',first),409);
+  await res(await call('capture',req(p,'stale-response-a',{actor_id:driver,connection:initial})),409);
+  await res(await call('release',req(p,'legacy-without-generation',{connection:link(driver,trip),reason:'cancelled'})),409);
+  assert.deepEqual(await totals(db,p),{balance:3,reserved_credits:1,charges:0});
+  const paid=req(p,'capture-generation-b',{actor_id:driver,connection});
+  const settlement=await res(await call('capture',paid));
+  assert.equal(settlement.settlement_created,true);
+  assert.equal((await res(await call('capture',paid))).repeated,true);
+  await res(await call('reserve',req(p,'captured-cannot-reopen',
+    {connection:{...link(driver,trip),generation_id:c,previous_generation_id:b},expires_at:future()})),409);
+  assert.deepEqual(await totals(db,p),{balance:2,reserved_credits:0,charges:1});
+});
+
+test('legacy linked alert reapply uses explicit null predecessor, preserving the original one-credit hold',
+ {skip:!disposable},async t=>{
+  const db=setup(t),p=id(70),driver=id(71),trip=id(72);await seed(db,p,2);
+  const source={kind:'alert',id:id(73)};
+  const hold=await res(await call('reserve',req(p,'legacy-alert-open',{source,expires_at:future()})));
+  const old=link(driver,trip);
+  await res(await call('reserve',req(p,'legacy-alert-link',{connection:old,origin:source})));
+  await res(await call('release',req(p,'legacy-alert-cancel',{connection:old,reason:'cancelled'})));
+  const versioned={...old,generation_id:id(74)};
+  await res(await call('reserve',req(p,'missing-null-predecessor',{connection:versioned,origin:source})),409);
+  const newRequest=req(p,'alert-reapply',
+    {connection:{...versioned,previous_generation_id:null},origin:source});
+  const reopened=await res(await call('reserve',newRequest));
+  assert.equal(reopened.reservation_id,hold.reservation_id);
+  assert.deepEqual(await totals(db,p),{balance:2,reserved_credits:1,charges:0});
+  await res(await call('capture',req(p,'legacy-direct-stale-effect',{actor_id:driver,connection:old})),409);
+  assert.equal((await res(await call('capture',req(p,'new-alert-reply',{actor_id:driver,connection:versioned})))).state,'captured');
+  assert.deepEqual(await totals(db,p),{balance:1,reserved_credits:0,charges:1});
+});
