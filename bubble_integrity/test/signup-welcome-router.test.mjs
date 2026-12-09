@@ -46,6 +46,10 @@ test('read-only fixture previews and disabled mutations remain server-only', asy
     assert.equal((await handler.fetch(request(path + 'record', { ...record, credits: 400 }))).status, 400);
     assert.equal((await handler.fetch(request(path + 'record', { ...record, account_created_at: '2026-02-30T12:00:00Z' }))).status, 400);
     assert.equal((await handler.fetch(request(path + 'record', record))).status, 503);
+    process.env.INTEGRITY_WRITES_ENABLED = 'false';
+    assert.equal((await handler.fetch(request(path + 'record', recordPreview))).status, 200);
+    assert.equal((await handler.fetch(request(path + 'record', record))).status, 503);
+    process.env.INTEGRITY_WRITES_ENABLED = 'true';
     const entry = { user_id: realId, operation_key: 'signup:welcome:' + realId, delta: 40, kind: 'bonus' };
     assert.equal((await handler.fetch(request(dev + '/internal/wallets/entry', entry))).status, 400);
   } finally {
