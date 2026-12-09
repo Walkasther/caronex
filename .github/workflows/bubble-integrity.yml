@@ -48,6 +48,7 @@ jobs:
       - run: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f bubble_integrity/migrations/005_projection_delivery.sql
       - run: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f bubble_integrity/migrations/006_group_packages.sql
       - run: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f bubble_integrity/migrations/007_group_package_reservations.sql
+      - run: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f bubble_integrity/migrations/008_expired_order_state.sql
       - run: npm test
         working-directory: bubble_integrity
       - name: Package development Neon function for connected deployment
