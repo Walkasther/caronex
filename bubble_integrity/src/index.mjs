@@ -348,6 +348,58 @@ function deliveryEnabled() {
 }
 
 const hashTicket = ticket => createHash('sha256').update(ticket).digest('hex');
+const canaryOrderId = 'ORDTST01M9BN2YDRSD04XAAZ297VWWE2';
+const canaryRecargaId = '1796761286897x218816251849605120';
+const canaryKey = `ledger:mp:order:${canaryOrderId}`;
+const canaryClaimEmpty = { valid: false, projection_key: '', claim_token: '', ticket: '' };
+const canaryEnabled = () =>
+  process.env.MP_LIVE_MODE === 'false' &&
+  process.env.BUBBLE_PROJECTION_CANARY_ENABLED === 'true';
+
+async function claimCanary(data) {
+  if (data?.schema_only === true) return canaryClaimEmpty;
+  if (!canaryEnabled()) fail(503, 'Canário Development desativado');
+  const ticket = randomUUID();
+  const token = randomUUID();
+  const { rows } = await pool.query(`
+    WITH candidate AS (
+      SELECT p.projection_key
+      FROM bubble_integrity.projection_outbox p
+      JOIN bubble_integrity.orders o ON o.mp_order_id=$1
+      JOIN bubble_integrity.ledger l ON l.operation_key=p.source_id
+      WHERE p.projection_key=$2 AND o.bubble_recarga_id=$3 AND o.state='credited'
+        AND p.source_id='mp:order:'||o.mp_order_id AND p.entity_kind='ledger'
+        AND l.kind='mercado_pago' AND l.bubble_user_id=o.bubble_user_id AND l.delta=o.credits
+        AND p.payload->>'operation_key'=l.operation_key
+        AND p.payload->>'recarga_id'=o.bubble_recarga_id
+        AND p.payload->>'user_id'=o.bubble_user_id
+        AND p.payload->>'kind'=l.kind
+        AND p.payload->>'delta'=l.delta::text
+        AND p.payload->>'balance_after'=l.balance_after::text
+        AND p.attempts<15 AND (
+          (p.status='pending' AND p.next_attempt_at<=now()) OR
+          (p.status='leased' AND p.lease_until<now())
+        )
+      FOR UPDATE OF p SKIP LOCKED
+    )
+    UPDATE bubble_integrity.projection_outbox p
+    SET status='leased',claim_token=$4,lease_until=now()+interval '3 minutes',
+        delivery_ticket_hash=$5,delivery_redeemed_at=NULL,attempts=attempts+1,updated_at=now()
+    FROM candidate c WHERE p.projection_key=c.projection_key
+    RETURNING p.projection_key,p.claim_token
+  `, [canaryOrderId,canaryKey,canaryRecargaId,token,hashTicket(ticket)]);
+  return rows.length ? { valid: true, projection_key: rows[0].projection_key, claim_token: rows[0].claim_token, ticket }
+    : canaryClaimEmpty;
+}
+
+async function ackCanary(data) {
+  if (data?.schema_only === true) return { status: 'preview', repeated: false };
+  if (!canaryEnabled()) fail(503, 'Canário Development desativado');
+  if (data?.projection_key !== canaryKey || !/^\d{10,20}x\d{10,24}$/.test(data?.bubble_thing_id ?? ''))
+    fail(400, 'Confirmação inválida para o canário');
+  return finishProjection(data, true, { requireRedeemed: true });
+}
+
 
 const emptyDelivery = {
   valid: false, projection_key: '', entity_kind: '', kind: '', operation_key: '', payment_order_id: '',
@@ -391,14 +443,16 @@ async function redeemDelivery(data) {
   if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(data?.ticket ?? '')) {
     return emptyDelivery;
   }
-  deliveryEnabled();
+  const general = process.env.MP_LIVE_MODE === 'false' &&
+    process.env.BUBBLE_PROJECTION_DELIVERY_ENABLED === 'true';
+  if (!general && !canaryEnabled()) fail(503, 'Projeção automática Development desativada');
   const { rows } = await pool.query(`
     UPDATE bubble_integrity.projection_outbox p
     SET delivery_redeemed_at=now(), updated_at=now()
     WHERE delivery_ticket_hash=$1 AND status='leased' AND lease_until>now()
-      AND delivery_redeemed_at IS NULL
+      AND delivery_redeemed_at IS NULL AND ($2::boolean OR projection_key=$3)
     RETURNING projection_key, entity_kind, payload
-  `, [hashTicket(data.ticket)]);
+  `, [hashTicket(data.ticket),general,canaryKey]);
   if (!rows.length) return emptyDelivery;
   const item = rows[0];
   const p = item.payload;
@@ -452,7 +506,7 @@ async function projectionSweep() {
   return { counts };
 }
 
-async function finishProjection(data, ok) {
+async function finishProjection(data, ok, { requireRedeemed = false } = {}) {
   if (!validId(data?.projection_key,240) || !validId(data?.claim_token,120)) fail(400,'Confirmação inválida');
   return transaction(async db => {
     const {rows}=await db.query('SELECT * FROM bubble_integrity.projection_outbox WHERE projection_key=$1 FOR UPDATE',[data.projection_key]);
@@ -466,6 +520,8 @@ async function finishProjection(data, ok) {
     if(item.status!=='leased' || item.claim_token!==data.claim_token || item.lease_until<new Date())
       fail(409,'Lease expirado ou pertencente a outra tentativa');
     if(ok) {
+      if (requireRedeemed && !item.delivery_redeemed_at)
+        fail(409, 'Ticket do canário ainda não resgatado');
       if(!validId(data.bubble_thing_id,120)) fail(400,'Registro do Bubble obrigatório');
       await db.query("UPDATE bubble_integrity.projection_outbox SET status='acked', bubble_thing_id=$2,acked_at=now(),claim_token=NULL,lease_until=NULL,delivery_ticket_hash=NULL,last_error=NULL,updated_at=now() WHERE projection_key=$1",
         [data.projection_key,data.bubble_thing_id]);
@@ -635,6 +691,8 @@ export default {
       if (path === '/internal/projections/claim' && request.method === 'POST') return response(await claimProjections(await body(request)));
       if (path === '/internal/projections/ack' && request.method === 'POST') return response(await finishProjection(await body(request),true));
       if (path === '/internal/projections/nack' && request.method === 'POST') return response(await finishProjection(await body(request),false));
+      if (path === '/internal/projections/canary/claim' && request.method === 'POST') return response(await claimCanary(await body(request)));
+      if (path === '/internal/projections/canary/ack' && request.method === 'POST') return response(await ackCanary(await body(request)));
       if (path === '/internal/projections/redeem' && request.method === 'POST') return response(await redeemDelivery(await body(request)));
       if (path === '/internal/payments/sweep' && request.method === 'POST') return response(await paymentSweep(await body(request)));
       if (path === '/internal/wallets/seed' && request.method === 'POST') return response(await seed(await body(request)));
