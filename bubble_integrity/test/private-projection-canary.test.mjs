@@ -4,7 +4,7 @@ import pg from 'pg';
 import handler from '../src/index.mjs';
 
 const integrationKey = 'fixture-private-connector-key';
-const tap = (path, payload, key = integrationKey) => handler.fetch(new Request('https://fixture.test' + path, {
+const tap = (path, payload, key = integrationKey) => handler.fetch(new Request('https://br-floral-shadow-bd22pz8o-caronexintegrity.compute.c-8.us-east-2.aws.neon.tech' + path, {
   method: 'POST', headers: {'x-integration-key': key}, body: JSON.stringify(payload),
 }));
 const claimPath = '/internal/projections/canary/claim';
@@ -13,7 +13,7 @@ const redeemPath = '/internal/projections/redeem';
 
 test('private canary leases and redeems exactly the fixed paid record, and only then ACKs', async t => {
   const patch = { BUBBLE_INTEGRATION_KEY: integrationKey, INTEGRITY_WRITES_ENABLED:'true',
-    MP_LIVE_MODE:'false', BUBBLE_PROJECTION_DELIVERY_ENABLED:'false', BUBBLE_PROJECTION_CANARY_ENABLED:'false' };
+    MP_LIVE_MODE:'false', BUBBLE_PROJECTION_DELIVERY_ENABLED:'false' };
   const restore = Object.fromEntries(Object.keys(patch).map(k => [k,process.env[k]]));
   Object.assign(process.env,patch);
   t.after(() => { for (const [k,v] of Object.entries(restore)) if (v===undefined) delete process.env[k]; else process.env[k]=v; });
@@ -50,12 +50,12 @@ test('private canary leases and redeems exactly the fixed paid record, and only 
   assert.equal((await tap(claimPath,{},'')).status,401);
   const dry=await tap(claimPath,{schema_only:true});
   assert.deepEqual(await dry.json(),{valid:false,projection_key:'',claim_token:'',ticket:''});
-  assert.equal((await tap(claimPath,{})).status,503);
+  assert.equal((await tap(claimPath,{})).status,400);
   assert.equal(callCount,0);
-  process.env.BUBBLE_PROJECTION_CANARY_ENABLED='true';
-  const {valid,projection_key,claim_token,ticket}=await (await tap(claimPath,{})).json();
+  const intent={recarga_id:'1796761286897x218816251849605120'};
+  const {valid,projection_key,claim_token,ticket}=await (await tap(claimPath,intent)).json();
   assert.equal(valid,true);
-  assert.equal((await (await tap(claimPath,{})).json()).valid,false);
+  assert.equal((await (await tap(claimPath,intent)).json()).valid,false);
   const ack={projection_key,claim_token,bubble_thing_id:'1796200000000x123456789012345678'};
   assert.equal((await tap(ackPath,ack)).status,409);
   const redeemed=await (await tap(redeemPath,{ticket})).json();
