@@ -42,6 +42,10 @@ test('schema-only requires private auth, Dev, and no accompanying fields while f
   assert.equal(answer.state,'preview');
   assert.equal(answer.reservation_id,'');
   await res(await call('reserve',{schema_only:true,actor_id:id(1)}),400);
+  const connector={schema_only:true,actor_id:'schema-preview',passenger_id:'schema-preview',
+    event_id:'schema-preview',expires_at:'schema-preview',source:null,connection:null,origin:null,reason:'schema-preview'};
+  for(const endpoint of ['reserve','capture','release','wallet'])
+    assert.equal((await res(await call(endpoint,connector))).state,'preview');
   await res(await call('reserve',{schema_only:true},''),401);
   await res(await call('reserve',{}),503);
 });
@@ -113,6 +117,10 @@ test('race between reply and cancellation has one outcome; expired unpublished h
   assert.equal(expire.state,'released');
   assert.equal(expire.reserved_credits,0);
   assert.equal((await res(await call('release',expireReq))).repeated,true);
+  const audit=await db.query(`SELECT actor_id,action,context,result_state FROM bubble_integrity.passenger_credit_events
+    WHERE passenger_id=$1 AND event_id='expiry-due'`,[p]);
+  assert.deepEqual(audit.rows,[{actor_id:'system:expiry',action:'release',context:{source,
+    connection:null,origin:null,reason:'expired'},result_state:'released'}]);
   assert.deepEqual(await totals(db,p),after);
 });
 
