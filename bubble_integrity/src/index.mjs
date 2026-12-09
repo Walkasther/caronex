@@ -220,11 +220,14 @@ async function register(data) {
   });
 }
 
-async function reconcile(id) {
+const isExpiredOrder = order => (order?.status === 'canceled' || order?.status === 'failed')
+  && order.status_detail === 'expired';
+
+async function reconcile(id, previouslyFetchedOrder) {
   if (!/^[-_A-Za-z0-9]{1,80}$/.test(id)) fail(400, 'Order ID inválido');
   const found = await pool.query('SELECT 1 FROM bubble_integrity.orders WHERE mp_order_id=$1', [id]);
   if (!found.rows.length) fail(404, 'Order ainda não registrada');
-  const providerOrder = await getOrder(id);
+  const providerOrder = previouslyFetchedOrder ?? await getOrder(id);
   if(isIncident(providerOrder)) return reconcileIncident(id,providerOrder);
   return transaction(async (db) => {
     const { rows } = await db.query('SELECT * FROM bubble_integrity.orders WHERE mp_order_id=$1 FOR UPDATE', [id]);
@@ -241,6 +244,15 @@ async function reconcile(id) {
         fail(409, 'Lançamento da Order inconsistente');
       return { status: 'already_credited', balance: entry.rows[0].balance_after,
         balance_before: entry.rows[0].balance_after - entry.rows[0].delta };
+    }
+    if (isExpiredOrder(providerOrder)) {
+      if (order.state === 'pending') {
+        await db.query("UPDATE bubble_integrity.orders SET state='expired' WHERE mp_order_id=$1 AND state='pending'", [id]);
+      }
+      // Preserve Bubble's existing result contract. Expiry has no ledger,
+      // credit, wallet, or projection side effects.
+      return { status: 'not_accredited', order_state: 'expired',
+        provider_status: providerOrder.status, provider_detail: providerOrder.status_detail };
     }
     if (!isAccredited(providerOrder, order.amount_brl)) return { status: 'not_accredited' };
     if (order.checkout_channel === 'card' && !['credit_card', 'debit_card'].includes(providerOrder.transactions?.payments?.[0]?.payment_method?.type))
@@ -338,7 +350,7 @@ function deliveryEnabled() {
 const hashTicket = ticket => createHash('sha256').update(ticket).digest('hex');
 
 const emptyDelivery = {
-  valid: false, projection_key: '', entity_kind: '', kind: '', operation_key: '',
+  valid: false, projection_key: '', entity_kind: '', kind: '', operation_key: '', payment_order_id: '',
   user_id: '', recarga_id: '', delta: 0, balance_after: 0, balance_before: 0,
   trip_id: '', author_id: '', subject_id: '', stars: 0, comment: '', bubble_key: '',
 };
@@ -390,12 +402,16 @@ async function redeemDelivery(data) {
   if (!rows.length) return emptyDelivery;
   const item = rows[0];
   const p = item.payload;
+  const paymentOrderId = p.kind === 'mercado_pago' && typeof p.operation_key === 'string'
+    ? /^mp:order:([-_A-Za-z0-9]{1,80})$/.exec(p.operation_key)?.[1] ?? ''
+    : '';
   return {
     valid: true,
     projection_key: item.projection_key,
     entity_kind: item.entity_kind,
     kind: p.kind ?? '',
     operation_key: p.operation_key ?? '',
+    payment_order_id: paymentOrderId,
     user_id: p.user_id ?? '',
     recarga_id: p.recarga_id ?? '',
     delta: p.delta ?? 0,
@@ -442,18 +458,22 @@ async function finishProjection(data, ok) {
     const {rows}=await db.query('SELECT * FROM bubble_integrity.projection_outbox WHERE projection_key=$1 FOR UPDATE',[data.projection_key]);
     if(!rows.length) fail(404,'Projeção inexistente');
     const item=rows[0];
-    if(item.status==='acked') return {status:'acked',repeated:true};
+    if (item.status === 'acked') {
+      if (ok && data.bubble_thing_id !== item.bubble_thing_id)
+        fail(409, 'Projeção já confirmada para outro registro do Bubble');
+      return { status: 'acked', repeated: true };
+    }
     if(item.status!=='leased' || item.claim_token!==data.claim_token || item.lease_until<new Date())
       fail(409,'Lease expirado ou pertencente a outra tentativa');
     if(ok) {
       if(!validId(data.bubble_thing_id,120)) fail(400,'Registro do Bubble obrigatório');
-      await db.query("UPDATE bubble_integrity.projection_outbox SET status='acked', bubble_thing_id=$2,acked_at=now(),claim_token=NULL,lease_until=NULL,last_error=NULL,updated_at=now() WHERE projection_key=$1",
+      await db.query("UPDATE bubble_integrity.projection_outbox SET status='acked', bubble_thing_id=$2,acked_at=now(),claim_token=NULL,lease_until=NULL,delivery_ticket_hash=NULL,last_error=NULL,updated_at=now() WHERE projection_key=$1",
         [data.projection_key,data.bubble_thing_id]);
       return {status:'acked'};
     }
     const reason=String(data.error||'Falha de projeção').slice(0,500);
     const delay=Math.min(3600,Math.pow(2,Math.min(10,item.attempts))*15);
-    await db.query("UPDATE bubble_integrity.projection_outbox SET status=CASE WHEN attempts>=15 THEN 'dead' ELSE 'pending' END,next_attempt_at=now()+($2::int*interval '1 second'),claim_token=NULL,lease_until=NULL,last_error=$3,updated_at=now() WHERE projection_key=$1",
+    await db.query("UPDATE bubble_integrity.projection_outbox SET status=CASE WHEN attempts>=15 THEN 'dead' ELSE 'pending' END,next_attempt_at=now()+($2::int*interval '1 second'),claim_token=NULL,lease_until=NULL,delivery_ticket_hash=NULL,last_error=$3,updated_at=now() WHERE projection_key=$1",
       [data.projection_key,delay,reason]);
     return {status:item.attempts>=15?'dead':'pending',retry_after_seconds:delay};
   });
