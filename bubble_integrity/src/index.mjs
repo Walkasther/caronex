@@ -5,6 +5,7 @@ import { parseTriggerDelivery } from '@neon/functions/triggers';
 import { deliverProjection } from './projection-delivery.mjs';
 import { makePassengerCreditService } from './passenger-credit.mjs';
 import { grantWelcomeCredits, parseSignupWelcomeRequest, recordTrustedSignup } from './signup-welcome-bonus.mjs';
+import { checkoutPreviewResponse, checkoutQuoteResponse, insertV2Order, parseCheckoutV2Request } from './economy-v2-checkout.mjs';
 
 const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL, max: 5 });
 if (process.env.DATABASE_URL) attachDatabasePool(pool);
@@ -190,7 +191,7 @@ async function summary(subjectId) {
   return rows[0];
 }
 
-async function register(data) {
+async function register(data, v2Quote) {
   if (!validId(data?.recarga_id) || !validId(data.order_id, 80) || !validId(data.reference, 64)
       || !validId(data.user_id) || !Number.isInteger(data.credits) || data.credits < 1 || data.credits > 500) fail(400, 'Recarga inválida');
   const expected = cents(data.amount_brl);
@@ -211,7 +212,8 @@ async function register(data) {
       const wallet = await db.query('SELECT 1 FROM bubble_integrity.wallets WHERE bubble_user_id=$1', [data.user_id]);
       if (!wallet.rows.length) fail(409, 'Carteira ainda não migrada');
     }
-    await db.query(`INSERT INTO bubble_integrity.orders
+    if (v2Quote) await insertV2Order(db, data, checkoutChannel, v2Quote);
+    else await db.query(`INSERT INTO bubble_integrity.orders
       (bubble_recarga_id,mp_order_id,external_reference,bubble_user_id,amount_brl,credits,checkout_channel)
       VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(bubble_recarga_id) DO NOTHING`,
       [data.recarga_id, data.order_id, data.reference, data.user_id,
@@ -221,6 +223,11 @@ async function register(data) {
     if (old.mp_order_id !== data.order_id || old.external_reference !== data.reference
         || old.bubble_user_id !== data.user_id || old.credits !== data.credits || cents(old.amount_brl) !== expected || old.checkout_channel !== checkoutChannel)
       fail(409, 'Recarga já vinculada a outros dados');
+    if (v2Quote) {
+      if (old.price_version !== v2Quote.priceVersion || old.price_pack_id !== v2Quote.packId)
+        fail(409, 'Recarga já vinculada a outra política de preço');
+      return { status: 'registered', state: old.state, recarga_id: data.recarga_id, ...checkoutQuoteResponse(v2Quote) };
+    }
     return { state: old.state, recarga_id: data.recarga_id };
   });
 }
@@ -730,6 +737,18 @@ export default {
         enabled();
         if (process.env.SIGNUP_WELCOME_BONUS_ENABLED !== 'true') fail(503, 'Bônus de cadastro desativado neste ambiente');
         return response(await (operation === 'record' ? recordTrustedSignup : grantWelcomeCredits)(pool, input.args));
+      }
+      if (request.method === 'POST' && /^\/internal\/orders\/(?:quote-v2|register-v2)$/.test(path)) {
+        if (!canaryEnabled(url)) fail(503, 'Recarga v2 em homologação exclusiva do Development');
+        const operation = path.endsWith('/quote-v2') ? 'quote' : 'register';
+        const input = parseCheckoutV2Request(operation, await body(request));
+        if (input.error === 'mismatch') fail(409, 'Valor ou créditos divergem da cotação v2');
+        if (input.error) fail(400, 'Seleção ou registro v2 inválido');
+        if (input.preview) return response(checkoutPreviewResponse(operation));
+        enabled();
+        if (process.env.ECONOMY_V2_ORDER_ENABLED !== 'true') fail(503, 'Recarga v2 desativada neste ambiente');
+        if (operation === 'quote') return response({ status: 'quoted', ...checkoutQuoteResponse(input.quote) });
+        return response(await register(input.order, input.quote));
       }
       // Authenticated reads remain available during a paused cutover; only
       // mutations depend on the write-enable switch.
