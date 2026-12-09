@@ -23,9 +23,9 @@ test('private canary leases and redeems exactly the fixed paid record, and only 
     if (sql.includes('WITH candidate AS')) {
       assert.match(sql,/FOR UPDATE OF p SKIP LOCKED/);
       const [order, key, recharge, token, hash] = args;
-      assert.match(order,/^ORDTST[A-Z0-9]*297VWWE2$/);
+      assert.match(order,/^ORDTST[A-Z0-9]*1K7ZKVR$/);
       assert.equal(key,'ledger:mp:order:'+order);
-      assert.equal(recharge,'1796761286897x218816251849605120');
+      assert.equal(recharge,'1796786177997x359680249670926340');
       if (stored) return {rows:[]};
       stored={status:'leased',claim_token:token,lease_until:new Date(Date.now()+10000),
         projection_key:key,hash,delivery_redeemed_at:null};
@@ -52,7 +52,7 @@ test('private canary leases and redeems exactly the fixed paid record, and only 
   assert.deepEqual(await dry.json(),{valid:false,projection_key:'',claim_token:'',ticket:''});
   assert.equal((await tap(claimPath,{})).status,400);
   assert.equal(callCount,0);
-  const intent={recarga_id:'1796761286897x218816251849605120'};
+  const intent={recarga_id:'1796786177997x359680249670926340'};
   const {valid,projection_key,claim_token,ticket}=await (await tap(claimPath,intent)).json();
   assert.equal(valid,true);
   assert.equal((await (await tap(claimPath,intent)).json()).valid,false);
@@ -80,7 +80,7 @@ test('disposable Postgres integration restricts the first claim and ACK to one s
   Object.assign(process.env,vars);
   const db=new pg.Pool({connectionString:dbUrl,max:1});
   t.after(async()=>{for(const[k,v]of Object.entries(prior)) if(v===undefined)delete process.env[k];else process.env[k]=v;await db.end();});
-  const fixed={order:'ORDTST01M9BN2YDRSD04XAAZ297VWWE2',recarga:'1796761286897x218816251849605120'};
+  const fixed={order:'ORDTST01M9CCTKKV93ZXW3A4S1K7ZKVR',recarga:'1796786177997x359680249670926340'};
   const other={order:'ORDTSTPRIVATECANARYCONTROL',recarga:'fixture-private-canary-control'};
   for(const [i,pair] of [fixed,other].entries()){
     const user='fixture-private-canary-'+i;
