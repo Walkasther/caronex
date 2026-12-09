@@ -716,6 +716,21 @@ export default {
       }
       if (!path.startsWith('/internal/')) fail(404, 'Não encontrado');
       authenticate(request);
+      if (request.method === 'POST' && /^\/internal\/signup-welcome\/(?:record|grant)$/.test(path)) {
+        if (!canaryEnabled(url)) fail(503, 'Bônus em homologação exclusiva do Development');
+        const operation = path.split('/').at(-1);
+        const input = parseSignupWelcomeRequest(operation, await body(request));
+        if (!input) fail(400, 'Prova de cadastro ou prévia inválida');
+        if (input.preview) {
+          const shape = { status: 'preview', repeated: false };
+          return response(operation === 'record' ? shape : {
+            ...shape, credits: 0, balance_before: 0, balance_after: 0, operation_key: 'schema-preview',
+          });
+        }
+        enabled();
+        if (process.env.SIGNUP_WELCOME_BONUS_ENABLED !== 'true') fail(503, 'Bônus de cadastro desativado neste ambiente');
+        return response(await (operation === 'record' ? recordTrustedSignup : grantWelcomeCredits)(pool, input.args));
+      }
       // Authenticated reads remain available during a paused cutover; only
       // mutations depend on the write-enable switch.
       if (request.method !== 'GET') enabled();
@@ -736,20 +751,6 @@ export default {
         if (process.env.PASSENGER_CREDIT_RESERVATION_ENABLED !== 'true')
           fail(503, 'Reserva de créditos desativada neste ambiente');
         return response(await passengerCredit(path.split('/').at(-1),data));
-      }
-      if (request.method === 'POST' && /^\/internal\/signup-welcome\/(?:record|grant)$/.test(path)) {
-        if (!canaryEnabled(url)) fail(503, 'Bônus em homologação exclusiva do Development');
-        const operation = path.split('/').at(-1);
-        const input = parseSignupWelcomeRequest(operation, await body(request));
-        if (!input) fail(400, 'Prova de cadastro ou prévia inválida');
-        if (input.preview) {
-          const shape = { status: 'preview', repeated: false };
-          return response(operation === 'record' ? shape : {
-            ...shape, credits: 0, balance_before: 0, balance_after: 0, operation_key: 'schema-preview',
-          });
-        }
-        if (process.env.SIGNUP_WELCOME_BONUS_ENABLED !== 'true') fail(503, 'Bônus de cadastro desativado neste ambiente');
-        return response(await (operation === 'record' ? recordTrustedSignup : grantWelcomeCredits)(pool, input.args));
       }
       if (path === '/internal/projections/claim' && request.method === 'POST') return response(await claimProjections(await body(request)));
       if (path === '/internal/projections/ack' && request.method === 'POST') return response(await finishProjection(await body(request),true));
