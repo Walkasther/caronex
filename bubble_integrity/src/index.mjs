@@ -3,6 +3,7 @@ import pg from 'pg';
 import { attachDatabasePool } from '@neon/functions';
 import { parseTriggerDelivery } from '@neon/functions/triggers';
 import { deliverProjection } from './projection-delivery.mjs';
+import { makePassengerCreditService } from './passenger-credit.mjs';
 
 const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL, max: 5 });
 if (process.env.DATABASE_URL) attachDatabasePool(pool);
@@ -112,6 +113,8 @@ async function transaction(fn) {
     throw error;
   } finally { client.release(); }
 }
+
+const passengerCredit = makePassengerCreditService({ transaction, fail });
 
 async function seed(data) {
   if (!validId(data?.user_id) || !Number.isSafeInteger(data.balance) || data.balance < 0) fail(400, 'Carteira inválida');
@@ -294,8 +297,8 @@ async function reconcileIncident(orderId, providerOrder) {
         [order.bubble_user_id,'Incidente de pagamento: '+orderId]);
       return { status:'review_required', incident:kind, reversed_credits:0 };
     }
-    const wallet = await db.query('SELECT balance FROM bubble_integrity.wallets WHERE bubble_user_id=$1 FOR UPDATE', [order.bubble_user_id]);
-    const debit = Math.min(Number(wallet.rows[0].balance),Number(order.credits));
+    const wallet = await db.query('SELECT balance,reserved_credits FROM bubble_integrity.wallets WHERE bubble_user_id=$1 FOR UPDATE', [order.bubble_user_id]);
+    const debit = Math.min(Number(wallet.rows[0].balance)-Number(wallet.rows[0].reserved_credits),Number(order.credits));
     // Debit atomically only if the full original credit is still available.
     if (debit !== Number(order.credits)) {
       await db.query('UPDATE bubble_integrity.wallets SET restricted=true,restriction_reason=$2 WHERE bubble_user_id=$1',
@@ -714,6 +717,24 @@ export default {
       // Authenticated reads remain available during a paused cutover; only
       // mutations depend on the write-enable switch.
       if (request.method !== 'GET') enabled();
+      if (request.method === 'POST' && /^\/internal\/passenger-credit\/(?:reserve|capture|release|wallet)$/.test(path)) {
+        if (!canaryEnabled(url)) fail(503, 'Reserva exclusiva do Development');
+        const data = await body(request);
+        if (data?.schema_only === true) {
+          const previewText = new Set(['actor_id','passenger_id','event_id','expires_at','reason']);
+          const previewNull = new Set(['source','connection','origin']);
+          if (Object.entries(data).some(([field,value]) => field !== 'schema_only'
+              && !(previewText.has(field) && value === 'schema-preview')
+              && !(previewNull.has(field) && value === null)))
+            fail(400, 'Prévia deve conter somente parâmetros sentinela');
+          return response({reservation_id:'',state:'preview',event_state:'preview',
+            balance:0,reserved_credits:0,available_credits:0,repeated:false,
+            settlement_created:false,released:false,connection_cancelled:false});
+        }
+        if (process.env.PASSENGER_CREDIT_RESERVATION_ENABLED !== 'true')
+          fail(503, 'Reserva de créditos desativada neste ambiente');
+        return response(await passengerCredit(path.split('/').at(-1),data));
+      }
       if (path === '/internal/projections/claim' && request.method === 'POST') return response(await claimProjections(await body(request)));
       if (path === '/internal/projections/ack' && request.method === 'POST') return response(await finishProjection(await body(request),true));
       if (path === '/internal/projections/nack' && request.method === 'POST') return response(await finishProjection(await body(request),false));
@@ -770,6 +791,8 @@ export default {
     } catch (error) {
       if (error instanceof HttpError) return response({ error: error.message }, error.status);
       if (error?.code === '23505') return response({ error: 'Registro já existente para outra chave' }, 409);
+      if (error?.code === '23514' && error.constraint === 'wallets_reserved_credits_check')
+        return response({ error: 'Saldo disponível insuficiente' }, 402);
       console.error('integrity request failed', { code: error?.code, name: error?.name });
       return response({ error: 'Erro interno' }, 500);
     }
